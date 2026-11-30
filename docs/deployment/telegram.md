@@ -1,6 +1,6 @@
-# Telegram gateway — Lessons 7A–8A
+# Telegram gateway — Lessons 7A–8B
 
-**Fictional data only.** This is an opt-in, single-owner DM setup using [Hermes's built-in Telegram adapter](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/telegram), not a bot framework. The baseline supports skill discovery and simulations without ledger access. Do not run a production bot, install a persistent service, or configure cron delivery from this guide. No gateway launch is needed on a development machine.
+**Fictional data only.** The Lesson 7 baseline is an opt-in, single-owner DM setup using [Hermes's built-in Telegram adapter](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/telegram). It supports skill discovery and simulations without ledger access. The separate Lesson 8B runner is the only path in this project that accepts a tester. Do not run a production bot, install a persistent service, or configure cron delivery from this guide. No gateway launch is needed on a development machine.
 
 ## Compatibility and workspace
 
@@ -130,7 +130,17 @@ Do not add terminal, file, code execution, delegation, browser, messaging, cron,
 
 The help response to `/finance bantuan` lists the exact syntax for fictional calculations. Example inputs: `/finance arus-kas 5000000 3500000`, `/finance anggaran 1500000 900000`, `/finance dana-darurat 3000000 6`, and `/finance target-tabungan 5000000 1000000 1000000`. Supported requests for transaction recording, ledger summaries and Excel are recognized but referred to the local CLI; arbitrary phrasing is not supported. Non-finance and mixed requests receive a refusal without being echoed. There is no live launcher in this lesson. Keep Telegram financial reads, writes and exports disabled until separately approved Bot API acceptance and deployment security checks pass.
 
-With the existing Hermes Python environment and a local checkout or source archive of the upstream `v0.23.4` tag, run `python -B tests/smoke_hermes_telegram_scope.py --hermes-source PATH_TO_HERMES_0_23_4` from this project. The probe verifies the imported adapter path, exercises handler registration and dispatch with SDK stand-ins, and rejects selected network, subprocess and SQLite events via a Python audit hook. It does not start the gateway or prove OS containment, live Bot API delivery, or service behavior. The Windows project regression discovered 111 unit tests (110 passed, 1 POSIX-only cron test skipped).
+Lesson 8A's original probe exercised handler registration and dispatch with SDK stand-ins. Its Windows project regression discovered 111 unit tests (110 passed, 1 POSIX-only cron test skipped). Use the expanded Lesson 8B probe for the current code.
+
+### Lesson 8B: tester mode
+
+**Offline verified; not enabled.** The trusted entry point must explicitly select `FinanceScopeGatewayRunner(config)`. The stock `hermes gateway run` command does not select it. This runner uses Hermes's adapter creation and transport lifecycle, not the general gateway bootstrap, model warm-up, session recovery, cron, or queued deliveries. It requires multiplexing explicitly disabled and Telegram as the only enabled platform, with no registry fallback or dependency installation. It rejects webhooks before initializing the Bot API client and disallows custom Bot API endpoints, local mode, home channels, and generic sends. Do not add a tester to the stock gateway allowlist or reuse an owner's agent profile, sessions, cron, or ledger clone.
+
+The private gateway configuration supplies positive integers in `platforms.telegram.extra.finance_owner_id` and `platforms.telegram.extra.finance_tester_id`. They must be distinct; omit the tester setting for owner-only mode. A new runner is required to pick up role changes. The callback trusts only the original non-bot Telegram sender when the numeric ID matches the private chat. Unauthorized, malformed, group, and channel updates receive no reply. No identity, role, or target chat is parsed from the message. Each valid reply goes only to that sender's chat, without retaining conversation state; Hermes may retain transport update receipts, not conversation content.
+
+Tester: `/start` or `/finance bantuan`, then `/finance edukasi dana-darurat` (or `arus-kas`, `anggaran`, `target-tabungan`) or a fictional simulation from the help menu. There is no free-form model. Coding, shell, role changes, mixed intent, and ledger requests are refused. The owner retains the local-CLI referral; neither role reads or mutates the ledger, exports Excel, or schedules delivery. Never send real financial data.
+
+Use the existing Hermes Python environment and the upstream `v0.23.4` tag: `python -B tests/smoke_hermes_telegram_scope.py --hermes-source PATH_TO_HERMES_0_23_4`. The probe exercises adapter mounting through the real Hermes lifecycle with an SDK/Bot API mock, including early DMs during connect, shutdown, and an explicit restart after simulated fatal polling. It checks role isolation, reply destinations, no agent dispatch, and no generic replay. A fatal adapter stops replying; calling `start()` again replaces it. No supervisor or guaranteed Telegram redelivery is provided. The real Python Telegram SDK/Bot API and VPS deployment were not exercised. No live launcher or service changes are included. Keep the tester off the live gateway pending separate approval and acceptance.
 
 ## 4. Verification (Lessons 7A–7D)
 

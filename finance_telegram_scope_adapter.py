@@ -1,24 +1,63 @@
-"""Offline-only, alternative Hermes Telegram adapter for Lesson 8A.
+"""Opt-in finance-only Telegram runner and adapter for Hermes v0.23.4.
 
-Reuse Hermes's transport, not its general gateway/agent dispatch. Not an
-installed plugin, launcher or replacement for the Lesson 7 ledger fixture.
+Reuse the Telegram transport, not the general message dispatcher. This is
+not an auto-loaded plugin, launcher or replacement for the Lesson 7 fixture.
 """
 import asyncio
 import logging
 
-from plugins.platforms.telegram.adapter import TelegramAdapter
+from gateway.config import Platform
+from gateway.platforms._shared import get_scoped_secret
+from gateway.platforms.base import SendResult
+from gateway.run_adapters import GatewayAdapterLifecycleMixin
+from plugins.platforms.telegram.adapter import TelegramAdapter, telegram_deps_present
 
 from finance_telegram_scope import reply_for_text
 
 log = logging.getLogger(__name__)
 
 
+def _numeric_id(value):
+    return type(value) is int and 0 < value < 2**52
+
+
+def _validate_roles(owner, tester):
+    if not _numeric_id(owner) or (tester is not None and (not _numeric_id(tester) or tester == owner)):
+        raise ValueError('Finance scope requires a numeric owner and an optional distinct numeric tester')
+
+
+def _validate_transport(config):
+    if config.home_channel is not None or any(config.extra.get(key) for key in (
+            'base_url', 'base_file_url', 'local_mode', 'webhook_url')):
+        raise ValueError('Finance scope requires official Bot API polling and no home channel')
+
+
 class FinanceScopeTelegramAdapter(TelegramAdapter):
-    def __init__(self, config, *, owner: int):
-        if type(owner) is not int or not 0 < owner < 2**52:
-            raise ValueError('One numeric Telegram owner is required')
+    def __init__(self, config, *, owner: int, tester: int | None = None):
+        _validate_roles(owner, tester)
+        _validate_transport(config)
         super().__init__(config)
-        self._finance_owner = owner
+        self._finance_roles = {owner: 'owner'}
+        if tester is not None:
+            self._finance_roles[tester] = 'tester'
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        _validate_transport(self.config)
+        if (get_scoped_secret('TELEGRAM_WEBHOOK_URL') or '').strip():
+            self._set_fatal_error('invalid_config', 'Finance scope does not support Telegram webhooks', retryable=False)
+            return False
+        return await super().connect(is_reconnect=is_reconnect)
+
+    async def _start_webhook_mode(self, *args, **kwargs):
+        # Fail closed even if the environment changes after the connection preflight.
+        raise RuntimeError('Finance scope does not support Telegram webhooks')
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
+        # Disallow generic sends, including notices and replay of a prior run's responses.
+        return SendResult(success=False, error='Finance scope replies only to validated DMs')
+
+    async def _set_status_indicator(self, online: bool) -> None:
+        return None  # No bot profile changes during shutdown either.
 
     def _wire_plugin_handlers(self, native=None):
         # Don't load additional native Telegram handlers into this route.
@@ -28,38 +67,110 @@ class FinanceScopeTelegramAdapter(TelegramAdapter):
         # No Hermes slash menus, auto-topics or status indicator.
         return None
 
+    def _admit_topic_follow(self, message):
+        # The SDK update processor runs before the callback; keep topic/session state out.
+        return None
+
     async def handle_message(self, event):
         # A synthetic or delayed event must never reach the gateway callback.
         return None
 
     def _register_handlers(self, app):
-        from telegram import Message, Update  # pyright: ignore[reportMissingImports]  # Optional Hermes SDK
+        from telegram import Update  # pyright: ignore[reportMissingImports]  # Optional Hermes SDK
         from telegram.ext import TypeHandler  # pyright: ignore[reportMissingImports]
 
         if not isinstance(app.handlers, dict) or app.handlers:
             raise RuntimeError('Finance scope requires an empty Telegram handler table')
 
-        async def receive(update, context):
-            raw = getattr(update, 'message', None)  # Never use effective_message: includes edits and guests.
-            if not isinstance(update, Update) or not isinstance(raw, Message):
-                return
-            sender, chat, text = (getattr(raw, key, None) for key in ('from_user', 'chat', 'text'))
-            uid, chat_id = getattr(sender, 'id', None), getattr(chat, 'id', None)
-            if (type(uid) is not int or type(chat_id) is not int or uid != self._finance_owner or chat_id != uid
-                    or getattr(sender, 'is_bot', None) is not False or getattr(chat, 'type', None) != 'private'
-                    or any(getattr(raw, key, None) is not None for key in (
-                        'edit_date', 'forward_origin', 'forward_date', 'sender_chat', 'via_bot',
-                        'business_connection_id', 'guest_query_id', 'message_thread_id', 'reply_to_message',
-                        'external_reply', 'quote')) or type(text) is not str):
-                return
-            # Only pure, fixed finance calculations are reachable; no model or tool executor.
-            try:
-                if self._bot is not None:
-                    async with asyncio.timeout(5):
-                        await self._bot.send_message(chat_id=uid, text=reply_for_text(text),
-                                                     parse_mode=None, disable_web_page_preview=True)
-            except Exception:
-                log.warning('Finance scope reply delivery unverified')
-
         # Every update is routed here instead of the inherited command/media/etc. handlers.
-        app.add_handler(TypeHandler(Update, receive, block=True))
+        # A bound callback lets Hermes distinguish a preparation failure from a completed update.
+        app.add_handler(TypeHandler(Update, self._receive_finance_update, block=True))
+
+    async def _receive_finance_update(self, update, context):
+        from telegram import Message, Update  # pyright: ignore[reportMissingImports]
+
+        raw = getattr(update, 'message', None)  # Never use effective_message: includes edits and guests.
+        if not isinstance(update, Update) or not isinstance(raw, Message):
+            return
+        sender, chat, text = (getattr(raw, key, None) for key in ('from_user', 'chat', 'text'))
+        uid, chat_id = getattr(sender, 'id', None), getattr(chat, 'id', None)
+        if (type(uid) is not int or type(chat_id) is not int or chat_id != uid
+                or getattr(sender, 'is_bot', None) is not False or getattr(chat, 'type', None) != 'private'
+                or any(getattr(raw, key, None) is not None for key in (
+                    'edit_date', 'forward_origin', 'forward_date', 'sender_chat', 'via_bot',
+                    'business_connection_id', 'guest_query_id', 'message_thread_id', 'reply_to_message',
+                    'external_reply', 'quote')) or type(text) is not str):
+            return
+        role = self._finance_roles.get(uid)
+        if role is None:
+            return
+        bot = self._bot
+        runner = self.gateway_runner
+        if (bot is None or self.has_fatal_error or context.application is not self._app
+                or (runner is not None and runner.adapters.get(Platform.TELEGRAM) is not self)):
+            self._fail_update_preparation()
+            return
+        # This callback has no agent, session, tools or ledger to dispatch to.
+        self._accept_update()
+        try:
+            async with asyncio.timeout(5):
+                await bot.send_message(chat_id=chat_id, text=reply_for_text(text, role=role),
+                                       parse_mode=None, disable_web_page_preview=True)
+        except Exception:
+            log.warning('Finance scope reply delivery unverified')
+
+
+class FinanceScopeGatewayRunner(GatewayAdapterLifecycleMixin):
+    """Use Hermes's adapter lifecycle without booting its agent or recovery machinery."""
+
+    _platform_lock_takeover_on_start = False
+
+    def __init__(self, config):
+        enabled = {platform for platform, value in config.platforms.items() if value.enabled}
+        if config.multiplex_profiles is not False or enabled != {Platform.TELEGRAM}:
+            raise ValueError('Finance scope requires one private profile with only Telegram enabled')
+        telegram = config.platforms[Platform.TELEGRAM]
+        owner = telegram.extra.get('finance_owner_id')
+        tester = telegram.extra.get('finance_tester_id')
+        _validate_roles(owner, tester)
+        _validate_transport(telegram)
+        self._finance_accounts = (owner, tester)
+        self.config = config
+        self.adapters = {}
+        self._lifecycle_lock = asyncio.Lock()
+
+    def _instantiate_adapter(self, platform, config):
+        if platform != Platform.TELEGRAM or not telegram_deps_present():
+            return None
+        owner, tester = self._finance_accounts
+        return FinanceScopeTelegramAdapter(config, owner=owner, tester=tester)
+
+    async def start(self) -> bool:
+        async with self._lifecycle_lock:
+            platform = Platform.TELEGRAM
+            current = self.adapters.get(platform)
+            if current is not None:
+                if current.is_connected:
+                    return True
+                del self.adapters[platform]
+                await self._safe_adapter_disconnect(current, platform)
+            adapter = self._create_adapter(platform, self.config.platforms[platform])
+            if adapter is None:
+                return False
+            # Polling can dispatch the first batch from inside connect(). Own the adapter before then.
+            self.adapters[platform] = adapter
+            connected = False
+            try:
+                connected = await self._connect_initial_adapter_with_timeout(adapter, platform) and adapter.is_connected
+                return connected
+            finally:
+                if not connected:
+                    del self.adapters[platform]
+                    await self._safe_adapter_disconnect(adapter, platform)
+
+    async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            platform = Platform.TELEGRAM
+            adapter = self.adapters.pop(platform, None)
+            if adapter is not None:
+                await self._safe_adapter_disconnect(adapter, platform)

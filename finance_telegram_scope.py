@@ -8,8 +8,19 @@ _HELP = ('Simulasi — data fiktif saja. Gunakan Rupiah bulat tanpa pemisah:\n'
          '/finance arus-kas <pemasukan> <pengeluaran>\n'
          '/finance anggaran <pagu> <realisasi>\n'
          '/finance dana-darurat <pengeluaran-esensial-bulanan> <bulan>\n'
-         '/finance target-tabungan <target> <saldo> <setoran-bulanan>\n'
-         'Untuk pencatatan, ringkasan ledger atau laporan Excel, gunakan CLI lokal.')
+         '/finance target-tabungan <target> <saldo> <setoran-bulanan>')
+_EDUCATION = {
+    '/finance edukasi arus-kas': 'Arus kas bersih = pemasukan bersih − pengeluaran pada periode yang sama. '
+                                'Hasilnya bukan saldo rekening.',
+    '/finance edukasi anggaran': 'Anggaran menetapkan batas pengeluaran per periode. '
+                                 'Sisa pagu = batas anggaran − pengeluaran aktual.',
+    '/finance edukasi dana-darurat': 'Dana darurat adalah cadangan yang mudah dicairkan saat pemasukan '
+                                     'terganggu atau muncul biaya tak terduga. Target simulasi = '
+                                     'pengeluaran esensial bulanan × bulan perlindungan.',
+    '/finance edukasi target-tabungan': 'Pisahkan saldo untuk tiap tujuan. Untuk setoran bulanan tetap '
+                                       'dan tanpa bunga, bagi sisa target dengan setoran bulanan '
+                                       'lalu bulatkan ke atas.',
+}
 _LEDGER_REQUESTS = frozenset({
     'catat pemasukan', 'catat pengeluaran', 'baca ringkasan transaksi', 'buat anggaran',
     'kelola target tabungan', 'minta analisis keuangan', 'buat laporan excel',
@@ -21,15 +32,20 @@ _SIMULATION = re.compile(
 )
 
 
-def reply_for_text(text: str) -> str:
+def reply_for_text(text: str, *, role: str = 'owner') -> str:
     """Match complete inputs; never interpret embedded text or execute a tool call."""
-    if type(text) is not str or len(text) > 128 or not text.isascii():
+    if role not in ('owner', 'tester') or type(text) is not str or len(text) > 128 or not text.isascii():
         return _REFUSAL
     text = text.lower()
-    if text in ('/finance', '/finance bantuan'):
-        return _HELP
+    if text in ('/start', '/finance', '/finance bantuan'):
+        help_text = _HELP + '\n\nTopik edukasi:\n' + '\n'.join(_EDUCATION)
+        if role == 'owner':
+            help_text += '\nUntuk pencatatan, ringkasan ledger atau laporan Excel, gunakan CLI lokal.'
+        return help_text
+    if text in _EDUCATION:
+        return f'Edukasi — {_EDUCATION[text]}'
     if text in _LEDGER_REQUESTS:
-        return _LOCAL
+        return _LOCAL if role == 'owner' else _REFUSAL
     match = _SIMULATION.fullmatch(text)
     if match is None:
         return _REFUSAL
