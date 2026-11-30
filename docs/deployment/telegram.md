@@ -148,6 +148,49 @@ Start with `/finance bantuan`. `/finance edukasi dana-darurat` accepts the exact
 
 Run `python -B -m unittest discover -s tests -p 'test_telegram*.py' -q` with the project interpreter. With the existing Hermes interpreter and upstream `v0.23.4` source, run `python -B tests/smoke_hermes_telegram_scope.py --hermes-source PATH_TO_HERMES_0_23_4`. The probe exercises actual adapter lifecycle with Telegram SDK/Bot API stand-ins and mocked Abacus HTTP, including early DMs, fatal polling recovery after explicit `start()`, and shutdown. Adapter replacements within the same runner share Hermes transport claims, so an in-flight completion is not submitted again if its update is replayed during replacement. This does not guarantee deduplication across process crashes or redelivery by Telegram. No live launcher, credentials changes, supervisor, VPS deployment, or live provider access is included. Keep all Telegram financial operations disabled until separately approved live acceptance and verifiable confirmation.
 
+### Lesson 8C: minimal foreground launcher
+
+`finance_telegram_launcher.py` explicitly constructs the existing
+`FinanceScopeGatewayRunner`; it never invokes the stock gateway or the financial
+engine. Ledger access, transaction operations, tools, and Excel remain disabled.
+This adds no service, daemon, deployment automation, or permission to activate a bot.
+
+On a separately approved host, use the Hermes v0.23.4 Python interpreter with its
+existing Telegram SDK and importable Hermes source. Set an absolute `HERMES_HOME`
+to the dedicated private profile outside the checkout, never the default profile.
+Use the existing `config.yaml` schema: `gateway.multiplex_profiles: false`, only
+`platforms.telegram.enabled: true`, and one positive integer in
+`platforms.telegram.extra.finance_owner_id`. Do not configure a tester, home channel,
+webhook, local Bot API, or custom endpoint. No username or phone number is required.
+Keep `TELEGRAM_BOT_TOKEN` and `ABACUS_API_KEY` only in that profile's private `.env`.
+The earlier numeric `TELEGRAM_ALLOWED_USERS` / `TELEGRAM_ALLOWED_CHATS` entries are
+permitted but do not replace the runner's original-DM owner check. Use a clean shell
+without inherited `TELEGRAM_*`, `GATEWAY_*`, or `ABACUS_*` values. Legacy
+`gateway.json`, linked configuration, missing credentials/SDK, and unsafe effective
+runner configuration are rejected. On Linux the profile and its configuration must
+be owned by the current account with no group/other permissions (directory `0700`,
+files `0600`); verify Windows ACLs separately.
+
+From the checkout, with that environment and interpreter:
+
+```bash
+python -B finance_telegram_launcher.py --preflight
+python -B finance_telegram_launcher.py
+```
+
+Preflight constructs and validates the runner without connecting. Start is foreground
+only; Ctrl+C invokes async cleanup and exits with code 130. A startup failure or
+disconnected/fatal transport stops the launcher rather than retrying or falling back
+to a general gateway. Error output is generic and upstream logging is suppressed to
+avoid exposing credentials or transport URLs.
+
+Verification in this workspace: mocked Telegram-targeted tests passed (33 tests,
+one POSIX-only skip). The single full-regression attempt discovered 120 tests and
+ended with four errors because `openpyxl` is absent, plus two skips. No dependencies
+were installed; regression acceptance and commit/push are blocked. Launcher tests
+use mocked configuration and runner lifecycle, not live Telegram or Abacus. Ubuntu
+24.04 execution and actual Bot API acceptance remain unverified. No bot was started.
+
 ## 4. Verification (Lessons 7A–7D)
 
 **Offline smoke, no token/SDK/LLM:** run `tests/smoke_hermes_telegram.py` with the Python interpreter from the installed Hermes runtime (not the finance venv). Use the actual executable path for that installation; on a venv-based install it is under `Scripts\python.exe` or `bin/python` in the Hermes venv. On PM-managed Windows installs the active runtime can be under `hermes\installs\…\environments\…\venv`, not the source tree. Keep Python optimization off.
