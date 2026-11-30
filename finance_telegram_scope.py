@@ -1,5 +1,6 @@
-"""Closed finance-only conversation; no model, tool registry, ledger or I/O."""
+"""Closed finance grammar; only canonical education/scenario prompts can reach completion."""
 import re
+from collections.abc import Awaitable, Callable
 
 _REFUSAL = 'Di luar cakupan. Saya hanya menangani keuangan pribadi. Ketik /finance bantuan.'
 _LOCAL = ('Permintaan keuangan dikenali, tetapi akses ledger Telegram belum aktif. '
@@ -9,22 +10,17 @@ _HELP = ('Simulasi — data fiktif saja. Gunakan Rupiah bulat tanpa pemisah:\n'
          '/finance anggaran <pagu> <realisasi>\n'
          '/finance dana-darurat <pengeluaran-esensial-bulanan> <bulan>\n'
          '/finance target-tabungan <target> <saldo> <setoran-bulanan>')
-_EDUCATION = {
-    '/finance edukasi arus-kas': 'Arus kas bersih = pemasukan bersih − pengeluaran pada periode yang sama. '
-                                'Hasilnya bukan saldo rekening.',
-    '/finance edukasi anggaran': 'Anggaran menetapkan batas pengeluaran per periode. '
-                                 'Sisa pagu = batas anggaran − pengeluaran aktual.',
-    '/finance edukasi dana-darurat': 'Dana darurat adalah cadangan yang mudah dicairkan saat pemasukan '
-                                     'terganggu atau muncul biaya tak terduga. Target simulasi = '
-                                     'pengeluaran esensial bulanan × bulan perlindungan.',
-    '/finance edukasi target-tabungan': 'Pisahkan saldo untuk tiap tujuan. Untuk setoran bulanan tetap '
-                                       'dan tanpa bunga, bagi sisa target dengan setoran bulanan '
-                                       'lalu bulatkan ke atas.',
-}
+_TOPICS = {'arus-kas': 'arus kas pribadi', 'anggaran': 'anggaran bulanan',
+           'dana-darurat': 'dana darurat', 'target-tabungan': 'target tabungan'}
+_EDUCATION = {f'/finance edukasi {name}': title for name, title in _TOPICS.items()}
+_ANALYSIS_PREFIX = '/finance analisis '
+_UNAVAILABLE = 'Respons GLM saat ini tidak tersedia.'
+_NOT_SAVED = 'Tidak ada data yang disimpan ke ledger.'
 _LEDGER_REQUESTS = frozenset({
     'catat pemasukan', 'catat pengeluaran', 'baca ringkasan transaksi', 'buat anggaran',
     'kelola target tabungan', 'minta analisis keuangan', 'buat laporan excel',
-    '/finance catat', '/finance ringkasan', '/finance anggaran', '/finance tabungan', '/finance excel',
+    '/finance catat', '/finance ringkasan', '/finance anggaran', '/finance dana-darurat',
+    '/finance tabungan', '/finance target-tabungan', '/finance excel',
 })
 _AMOUNT = r'([0-9]{1,15})'
 _SIMULATION = re.compile(
@@ -32,26 +28,17 @@ _SIMULATION = re.compile(
 )
 
 
-def reply_for_text(text: str, *, role: str = 'owner') -> str:
-    """Match complete inputs; never interpret embedded text or execute a tool call."""
-    if role not in ('owner', 'tester') or type(text) is not str or len(text) > 128 or not text.isascii():
-        return _REFUSAL
-    text = text.lower()
-    if text in ('/start', '/finance', '/finance bantuan'):
-        help_text = _HELP + '\n\nTopik edukasi:\n' + '\n'.join(_EDUCATION)
-        if role == 'owner':
-            help_text += '\nUntuk pencatatan, ringkasan ledger atau laporan Excel, gunakan CLI lokal.'
-        return help_text
-    if text in _EDUCATION:
-        return f'Edukasi — {_EDUCATION[text]}'
-    if text in _LEDGER_REQUESTS:
-        return _LOCAL if role == 'owner' else _REFUSAL
+def _normalized(text: str) -> str:
+    return text.lower() if type(text) is str and len(text) <= 128 and text.isascii() else ''
+
+
+def _simulation(text: str) -> tuple[str, str, str] | None:
     match = _SIMULATION.fullmatch(text)
     if match is None:
-        return _REFUSAL
+        return None
     kind, first, second, third = match.groups()
     if (kind == 'target-tabungan') != (third is not None):
-        return _REFUSAL
+        return None
     a, b = int(first), int(second)
 
     def rupiah(amount):
@@ -59,20 +46,63 @@ def reply_for_text(text: str, *, role: str = 'owner') -> str:
 
     if kind == 'arus-kas':
         result = f'Arus kas bersih = {rupiah(a)} − {rupiah(b)} = {rupiah(a - b)}.'
+        fact = 'Arus kas defisit' if a < b else 'Arus kas surplus' if a > b else 'Arus kas impas'
     elif kind == 'anggaran':
         result = f'Sisa pagu = {rupiah(a)} − {rupiah(b)} = {rupiah(a - b)}.'
+        fact = ('Pengeluaran melampaui pagu' if b > a else 'Pengeluaran di bawah pagu'
+                if b < a else 'Pengeluaran tepat pada pagu')
     elif kind == 'dana-darurat':
         if not 1 <= b <= 120:
-            return _REFUSAL
+            return None
         result = f'Target dana darurat = {rupiah(a)}/bulan × {b} bulan = {rupiah(a * b)}.'
+        horizon = 'horizon pendek' if b < 3 else 'horizon menengah' if b <= 6 else 'horizon panjang'
+        fact = f'Target dana darurat memakai {horizon}' if a else 'Asumsi pengeluaran esensial nol perlu ditinjau'
     else:
         assert third is not None  # Guaranteed by the input grammar above.
         contribution = int(third)
         if not contribution:
-            return _REFUSAL
+            return None
         remaining = max(0, a - b)
         months = (remaining + contribution - 1) // contribution
         result = (f'Sisa = maks(0, {rupiah(a)} − {rupiah(b)}) = {rupiah(remaining)}. '
                   f'Estimasi = {rupiah(remaining)} ÷ {rupiah(contribution)}/bulan, '
                   f'dibulatkan ke atas: {months} bulan tanpa bunga atau penarikan.')
-    return f'Simulasi — data fiktif. {result} Tidak ada data yang disimpan.'
+        fact = ('Target sudah tercapai' if not remaining else 'Estimasi tercapai dalam setahun'
+                if months <= 12 else 'Estimasi membutuhkan lebih dari setahun')
+    return kind, result, fact
+
+
+def reply_for_text(text: str) -> str:
+    """Local-only help, refusal, and deterministic fictional calculations."""
+    text = _normalized(text)
+    if text in ('/start', '/finance', '/finance bantuan'):
+        return (_HELP + '\n\nEdukasi via Abacus.AI:\n' + '\n'.join(_EDUCATION)
+                + '\nAnalisis via Abacus.AI: sisipkan analisis setelah /finance, misalnya '
+                '/finance analisis arus-kas 5000000 3500000. Jangan kirim data keuangan asli.\n'
+                'Untuk operasi ledger atau laporan Excel, gunakan CLI lokal.')
+    if text in _LEDGER_REQUESTS:
+        return _LOCAL
+    scenario = _simulation(text)
+    if scenario is not None:
+        return f'Simulasi — data fiktif. {scenario[1]} {_NOT_SAVED}'
+    return _REFUSAL
+
+
+async def reply_with_model(text: str, complete: Callable[[str], Awaitable[str | None]]) -> str:
+    """Allowlist before calling GLM; never pass verbatim chat text or an operation to it."""
+    text = _normalized(text)
+    topic = _EDUCATION.get(text)
+    if topic is not None:
+        generated = await complete(f'Jelaskan konsep {topic} secara umum. Beri satu contoh fiktif sederhana.')
+        return f'Edukasi — {generated}' if generated else _UNAVAILABLE
+    if text.startswith(_ANALYSIS_PREFIX):
+        scenario = _simulation('/finance ' + text[len(_ANALYSIS_PREFIX):])
+        if scenario is not None:
+            kind, result, fact = scenario
+            generated = await complete(
+                f'Topik: {_TOPICS[kind]}. Ringkasan kualitatif skenario fiktif: {fact}. '
+                'Berikan interpretasi singkat dan satu saran tanpa menebak nominal atau mengulang perhitungan.'
+            )
+            explanation = f'Interpretasi GLM: {generated}' if generated else _UNAVAILABLE
+            return f'Simulasi — data fiktif. {result}\n\n{explanation}\n\n{_NOT_SAVED}'
+    return reply_for_text(text)

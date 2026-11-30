@@ -42,9 +42,10 @@
 - `finance_telegram.py` hanya untuk pengujian offline dengan harness tepercaya dan ledger terisolasi; jangan daftarkan sebagai tool/skill atau mengganti jalur dengan shell. ID atau konfirmasi dari prompt, argumen, dan environment shell bukan bukti otorisasi. Terapkan pembatasan akses di luar instruksi ini.
 - Untuk perubahan lokal yang diminta lewat percakapan, tampilkan pratinjau ledger, operasi, nilai lama dan baru bila relevan, serta versi dan alasan yang diwajibkan skill. Tunggu jawaban eksplisit atas pratinjau sebelum memanggil operasi yang menulis, termasuk `prepare-add`; ikuti validasi, versi dan idempotensi CLI. Jangan terima persetujuan ambigu, kutipan, atau persetujuan lama setelah payload/sesi berubah. Jika hasil tidak pasti, baca status/riwayat sebelum retry.
 
-## Tester Telegram — Lesson 8B
-- Satu tester opsional boleh masuk lewat `FinanceScopeGatewayRunner` yang eksplisit, bukan gateway stok. ID owner dan tester terpisah di konfigurasi profil privat; otorisasi hanya dari metadata DM Telegram asli. Keduanya tidak memakai model, tool, sesi, atau ledger; tester hanya menerima edukasi statis dan simulasi fiktif deterministik.
-- Jangan tambahkan tester ke allowlist gateway stok. Verifikasi offline saja; tidak ada izin aktivasi, perubahan kredensial, pengiriman live, baca/tulis ledger, atau ekspor.
+## Telegram single-user — menggantikan mode tester Lesson 8B
+- `FinanceScopeGatewayRunner` hanya melayani satu pengguna utama. Simpan ID numerik pengguna itu dalam `finance_owner_id` pada profil privat; `owner_id` merujuk pengguna bot, bukan operator VPS/GitHub. Tidak ada role tester atau akses gateway stok. Otorisasi hanya dari metadata DM Telegram asli.
+- Cocokkan perintah utuh sebelum memanggil GLM melalui Abacus.AI. Kirim hanya topik atau ringkasan kualitatif fiktif; jangan kirim isi chat mentah, identitas, nominal, histori, file, atau data ledger. Jalur model hanya menghasilkan teks, tidak menyediakan tool atau fallback agen umum.
+- Verifikasi offline saja; tidak ada izin aktivasi, perubahan kredensial/VPS, pengiriman live, baca/tulis ledger, atau ekspor. Otorisasi DM tidak menggantikan konfirmasi operasi finansial.
 
 ## Rencana kemampuan — belum diaktifkan
 - Penggunaan pencatatan percakapan di luar ledger uji fiktif.

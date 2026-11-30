@@ -12,7 +12,8 @@ from gateway.platforms.base import SendResult
 from gateway.run_adapters import GatewayAdapterLifecycleMixin
 from plugins.platforms.telegram.adapter import TelegramAdapter, telegram_deps_present
 
-from finance_telegram_scope import reply_for_text
+from finance_telegram_abacus import AbacusFinanceText
+from finance_telegram_scope import reply_with_model
 
 log = logging.getLogger(__name__)
 
@@ -21,9 +22,9 @@ def _numeric_id(value):
     return type(value) is int and 0 < value < 2**52
 
 
-def _validate_roles(owner, tester):
-    if not _numeric_id(owner) or (tester is not None and (not _numeric_id(tester) or tester == owner)):
-        raise ValueError('Finance scope requires a numeric owner and an optional distinct numeric tester')
+def _validate_owner(owner_id):
+    if not _numeric_id(owner_id):
+        raise ValueError('Finance scope requires one numeric Telegram owner ID')
 
 
 def _validate_transport(config):
@@ -33,13 +34,12 @@ def _validate_transport(config):
 
 
 class FinanceScopeTelegramAdapter(TelegramAdapter):
-    def __init__(self, config, *, owner: int, tester: int | None = None):
-        _validate_roles(owner, tester)
+    def __init__(self, config, *, owner_id: int, api_key: str | None = None):
+        _validate_owner(owner_id)
         _validate_transport(config)
         super().__init__(config)
-        self._finance_roles = {owner: 'owner'}
-        if tester is not None:
-            self._finance_roles[tester] = 'tester'
+        self._finance_owner_id = owner_id
+        self._finance_completion = AbacusFinanceText(api_key)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         _validate_transport(self.config)
@@ -86,6 +86,13 @@ class FinanceScopeTelegramAdapter(TelegramAdapter):
         # A bound callback lets Hermes distinguish a preparation failure from a completed update.
         app.add_handler(TypeHandler(Update, self._receive_finance_update, block=True))
 
+    def _reply_bot(self, app):
+        runner = self.gateway_runner
+        if (self.has_fatal_error or app is not self._app
+                or (runner is not None and runner.adapters.get(Platform.TELEGRAM) is not self)):
+            return None
+        return self._bot
+
     async def _receive_finance_update(self, update, context):
         from telegram import Message, Update  # pyright: ignore[reportMissingImports]
 
@@ -94,27 +101,25 @@ class FinanceScopeTelegramAdapter(TelegramAdapter):
             return
         sender, chat, text = (getattr(raw, key, None) for key in ('from_user', 'chat', 'text'))
         uid, chat_id = getattr(sender, 'id', None), getattr(chat, 'id', None)
-        if (type(uid) is not int or type(chat_id) is not int or chat_id != uid
+        if (type(uid) is not int or type(chat_id) is not int or uid != self._finance_owner_id or chat_id != uid
                 or getattr(sender, 'is_bot', None) is not False or getattr(chat, 'type', None) != 'private'
                 or any(getattr(raw, key, None) is not None for key in (
                     'edit_date', 'forward_origin', 'forward_date', 'sender_chat', 'via_bot',
                     'business_connection_id', 'guest_query_id', 'message_thread_id', 'reply_to_message',
                     'external_reply', 'quote')) or type(text) is not str):
             return
-        role = self._finance_roles.get(uid)
-        if role is None:
-            return
-        bot = self._bot
-        runner = self.gateway_runner
-        if (bot is None or self.has_fatal_error or context.application is not self._app
-                or (runner is not None and runner.adapters.get(Platform.TELEGRAM) is not self)):
+        bot = self._reply_bot(context.application)
+        if bot is None:
             self._fail_update_preparation()
             return
-        # This callback has no agent, session, tools or ledger to dispatch to.
+        # No agent, session, tools or ledger. Mark handoff before attempting a provider call.
         self._accept_update()
         try:
+            reply = await reply_with_model(text, self._finance_completion.complete)
+            if self._reply_bot(context.application) is not bot:
+                return  # The old Bot API client may have retired while GLM was responding.
             async with asyncio.timeout(5):
-                await bot.send_message(chat_id=chat_id, text=reply_for_text(text, role=role),
+                await bot.send_message(chat_id=chat_id, text=reply,
                                        parse_mode=None, disable_web_page_preview=True)
         except Exception:
             log.warning('Finance scope reply delivery unverified')
@@ -130,20 +135,28 @@ class FinanceScopeGatewayRunner(GatewayAdapterLifecycleMixin):
         if config.multiplex_profiles is not False or enabled != {Platform.TELEGRAM}:
             raise ValueError('Finance scope requires one private profile with only Telegram enabled')
         telegram = config.platforms[Platform.TELEGRAM]
-        owner = telegram.extra.get('finance_owner_id')
-        tester = telegram.extra.get('finance_tester_id')
-        _validate_roles(owner, tester)
+        if 'finance_tester_id' in telegram.extra:
+            raise ValueError('Remove the legacy finance_tester_id setting from the private profile')
+        owner_id = telegram.extra.get('finance_owner_id')
+        _validate_owner(owner_id)
         _validate_transport(telegram)
-        self._finance_accounts = (owner, tester)
+        self._finance_owner_id = owner_id
         self.config = config
         self.adapters = {}
         self._lifecycle_lock = asyncio.Lock()
+        self._telegram_seen_updates: dict[str, float] = {}
+        self._telegram_inflight_updates: dict = {}
 
     def _instantiate_adapter(self, platform, config):
         if platform != Platform.TELEGRAM or not telegram_deps_present():
             return None
-        owner, tester = self._finance_accounts
-        return FinanceScopeTelegramAdapter(config, owner=owner, tester=tester)
+        adapter = FinanceScopeTelegramAdapter(config, owner_id=self._finance_owner_id,
+                                              api_key=get_scoped_secret('ABACUS_API_KEY'))
+        # Hermes v0.23.4 polling claims are keyed by bot and update ID. Keep the same
+        # maps for this runner: a long completion may outlive a retired adapter's stop.
+        adapter._seen_update_ids = self._telegram_seen_updates
+        adapter._inflight_update_ids = self._telegram_inflight_updates
+        return adapter
 
     async def start(self) -> bool:
         async with self._lifecycle_lock:
