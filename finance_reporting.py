@@ -5,7 +5,7 @@ import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isclose
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -42,11 +42,12 @@ def _excel_text(value: str) -> str:
     return re.sub(r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]", "\ufffd", value)
 
 
-def summarize(rows: list[tuple[Transaction, int]]) -> tuple[Totals, list[tuple[str, Totals]]]:
+def summarize(rows: list[tuple[Transaction, int]], *, calendar_zone: timezone = PONTIANAK
+              ) -> tuple[Totals, list[tuple[str, Totals]]]:
     """Calculate exact Rupiah totals, grouped by the effective local month."""
     months: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for row, _ in rows:
-        month = datetime.fromisoformat(row.occurred_at).astimezone(PONTIANAK).isoformat()[:7]
+        month = datetime.fromisoformat(row.occurred_at).astimezone(calendar_zone).isoformat()[:7]
         group = months[month]
         group[0 if row.transaction_type == "income" else 1] += row.amount_rupiah
         group[2] += 1
@@ -110,7 +111,8 @@ def _tabular_rows(ws: "Worksheet", header: tuple[str, ...],
 
 def _workbook(rows: list[tuple[Transaction, int]], ledger: str, totals: Totals,
               months: list[tuple[str, Totals]], budgets: list[BudgetCells], fund: FundCells | None,
-              goals: list[SavingsCells]) -> "Workbook":
+              goals: list[SavingsCells], *, calendar_zone: timezone = PONTIANAK,
+              fictional: bool = True) -> "Workbook":
     from openpyxl import Workbook
     from openpyxl.chart import BarChart, Reference
     from openpyxl.chart.data_source import AxDataSource, StrData, StrRef, StrVal
@@ -120,7 +122,8 @@ def _workbook(rows: list[tuple[Transaction, int]], ledger: str, totals: Totals,
     assert dashboard is not None
     dashboard.title = SHEETS[0]
     data, monthly, budget_sheet, fund_sheet, savings = [wb.create_sheet(name) for name in SHEETS[1:]]
-    subtitle = f"Simulasi — data fiktif | Ledger: {ledger} | Asia/Pontianak (UTC+07:00)"
+    scope = "Simulasi — data fiktif" if fictional else "Pribadi — jangan dibagikan"
+    subtitle = f"{scope} | Ledger: {ledger} | {calendar_zone}"
     _sheet_header(dashboard, "Laporan Keuangan", subtitle, (26, 26, 24, 24, 20))
     _tabular_rows(dashboard, ("Metrik", "Nilai"), zip(
         ("Total pemasukan", "Total pengeluaran", "Arus kas bersih", "Jumlah transaksi"), totals,
@@ -132,7 +135,8 @@ def _workbook(rows: list[tuple[Transaction, int]], ledger: str, totals: Totals,
     _sheet_header(data, "Transaksi — versi efektif", subtitle, (39, 37, 15, 27, 48, 24, 17))
     _tabular_rows(data, ("ID transaksi", "Tanggal transaksi", "Jenis transaksi", "Kategori", "Deskripsi",
                          "Nominal (Rp)", "Versi efektif"), (
-        (row.id, row.occurred_at, row.transaction_type, row.category, row.description, row.amount_rupiah, version)
+        (row.id, datetime.fromisoformat(row.occurred_at).astimezone(calendar_zone).isoformat(timespec='microseconds'),
+         row.transaction_type, row.category, row.description, row.amount_rupiah, version)
         for row, version in rows
     ), (6,), wrap_column=5)
     _sheet_header(monthly, "Rekap Bulanan", subtitle, (19, 23, 23, 23, 20))
@@ -143,7 +147,7 @@ def _workbook(rows: list[tuple[Transaction, int]], ledger: str, totals: Totals,
         chart.type = "col"
         chart.title = "Pemasukan dan Pengeluaran Bulanan"
         chart.y_axis.title = "Rupiah"
-        chart.x_axis.title = "Bulan (Asia/Pontianak)"
+        chart.x_axis.title = f"Bulan ({calendar_zone})"
         chart.width, chart.height = 23, 12
         chart.add_data(Reference(monthly, min_col=2, max_col=3, min_row=4, max_row=monthly.max_row),
                        titles_from_data=True)
@@ -256,8 +260,9 @@ def _verify_savings(ws: "Worksheet", expected: list[SavingsCells]) -> None:
                 raise OSError("Nilai target tabungan gagal diverifikasi.")
 
 
-def export_report(db_path: Path, output: Path, *, ledger: str) -> int:
-    """Export from an explicitly supplied, trusted fictional DB, never the default."""
+def export_report(db_path: Path, output: Path, *, ledger: str, calendar_zone: timezone = PONTIANAK,
+                  fictional: bool = True) -> int:
+    """Export from an explicitly supplied, trusted DB, never the default."""
     from openpyxl import load_workbook
 
     if db_path.resolve() == DEFAULT_DB_PATH or output.suffix.lower() != ".xlsx":
@@ -265,7 +270,7 @@ def export_report(db_path: Path, output: Path, *, ledger: str) -> int:
     if output.resolve() == db_path.resolve():
         raise ValueError("Workbook tidak boleh menggantikan ledger.")
     reject_hardlinked_ledger(db_path)
-    with BudgetStore(db_path).reporting_connection() as (conn, rows, budget_rows):
+    with BudgetStore(db_path).reporting_connection(calendar_zone=calendar_zone) as (conn, rows, budget_rows):
         fund = _fund_cells(read_fund_summary(conn))
         goals: list[SavingsCells] = [
             (row['id'], _excel_text(row['name']), row['due_date'], row['target_rupiah'], row['balance_rupiah'],
@@ -274,7 +279,7 @@ def export_report(db_path: Path, output: Path, *, ledger: str) -> int:
             for row in read_savings_summaries(conn)
         ]
     budgets = [_budget_cells(row) for row in budget_rows]
-    totals, months = summarize(rows)
+    totals, months = summarize(rows, calendar_zone=calendar_zone)
     if (totals[0] > MAX_EXCEL_INTEGER or totals[1] > MAX_EXCEL_INTEGER
             or any(version > MAX_EXCEL_INTEGER for _, version in rows)
             or any(row.amount_rupiah > MAX_EXCEL_INTEGER for row in budget_rows)
@@ -285,7 +290,8 @@ def export_report(db_path: Path, output: Path, *, ledger: str) -> int:
         raise ValueError("Jumlah transaksi, anggaran, atau target tabungan melebihi kapasitas worksheet Excel.")
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    with closing(_workbook(rows, ledger, totals, months, budgets, fund, goals)) as wb:
+    with closing(_workbook(rows, ledger, totals, months, budgets, fund, goals,
+                           calendar_zone=calendar_zone, fictional=fictional)) as wb:
         with NamedTemporaryFile(prefix=".laporan-", suffix=".xlsx", dir=output.parent, delete=False) as handle:
             temp = Path(handle.name)
         try:

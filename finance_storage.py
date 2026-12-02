@@ -162,13 +162,14 @@ def _day(value: str | None) -> date | None:
     return date.fromisoformat(value)
 
 
-def _bounds(start_date: str | None, end_date: str | None) -> dict[str, str | None]:
+def _bounds(start_date: str | None, end_date: str | None,
+            calendar_zone: timezone = PONTIANAK) -> dict[str, str | None]:
     start, end = _day(start_date), _day(end_date)
     if start is not None and end is not None and start > end:
         raise ValueError("Tanggal awal tidak boleh setelah tanggal akhir.")
     return {
-        "start": _local_iso(datetime.combine(start, time.min, PONTIANAK)) if start else None,
-        "end": _local_iso(datetime.combine(end, time.max, PONTIANAK)) if end else None,
+        "start": _local_iso(datetime.combine(start, time.min, calendar_zone)) if start else None,
+        "end": _local_iso(datetime.combine(end, time.max, calendar_zone)) if end else None,
     }
 
 
@@ -322,6 +323,27 @@ class TransactionStore:
             if self._defer_init and not self._read_only:
                 self._initialize(conn)
             return self._save_add(conn, key, payload)
+
+    def commit_add_batch(self, items: list[dict[str, Any]]) -> None:
+        """Atomically add a validated batch; never extend a partial or conflicting replay."""
+        fields = []
+        for item in items:
+            payload = dict(item)
+            key = _text(payload.pop('idempotency_key'), 'Idempotency key', 128, strip=False)
+            fields.append((key, _add_payload(**payload)))
+        if not 2 <= len(fields) <= 6 or len({key for key, _ in fields}) != len(fields):
+            raise ValueError('Batch harus memiliki 2–6 transaksi dengan key berbeda.')
+        with self._connection(existing=True) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            existing = [self._lookup_add(conn, None, key) for key, _ in fields]
+            if any(existing):
+                if not all(status and status['status'] == 'committed'
+                           and payload == tuple(status['payload'][field] for field in _ADD_FIELDS)
+                           for status, (_, payload) in zip(existing, fields)):
+                    raise IdempotencyConflict('Batch bertentangan dengan transaksi sebelumnya.')
+                return
+            for key, payload in fields:
+                self._save_add(conn, key, payload)
 
     @staticmethod
     def _save_add(conn: sqlite3.Connection, key: str, payload: tuple[str, int, str, str | None, str]) -> Transaction:
@@ -509,19 +531,19 @@ class TransactionStore:
 
     def list_transactions(
         self, *, start_date: str | None = None, end_date: str | None = None,
-        transaction_type: str | None = None,
+        transaction_type: str | None = None, calendar_zone: timezone = PONTIANAK,
     ) -> list[Transaction]:
         """Return in time/ID order; both local calendar dates are inclusive."""
         return [row for row, _ in self.list_versioned_transactions(
-            start_date=start_date, end_date=end_date, transaction_type=transaction_type,
+            start_date=start_date, end_date=end_date, transaction_type=transaction_type, calendar_zone=calendar_zone,
         )]
 
     def list_versioned_transactions(
         self, *, start_date: str | None = None, end_date: str | None = None,
-        transaction_type: str | None = None,
+        transaction_type: str | None = None, calendar_zone: timezone = PONTIANAK,
     ) -> list[tuple[Transaction, int]]:
         """Read the latest row and its version together in one snapshot."""
-        params = _bounds(start_date, end_date)
+        params = _bounds(start_date, end_date, calendar_zone)
         params["kind"] = _type(transaction_type) if transaction_type is not None else None
         with self._connection(snapshot=True) as conn:
             rows = conn.execute(
@@ -532,12 +554,13 @@ class TransactionStore:
             return [(Transaction(**{key: row[key] for key in row.keys() if key != "version"}), row["version"])
                     for row in rows]
 
-    def cash_flow(self, *, start_date: str | None = None, end_date: str | None = None) -> CashFlow:
+    def cash_flow(self, *, start_date: str | None = None, end_date: str | None = None,
+                  calendar_zone: timezone = PONTIANAK) -> CashFlow:
         """Sum exact integers without SQLite SUM's signed-64-bit overflow."""
         income = expense = count = 0
         with self._connection(snapshot=True) as conn:
             rows = conn.execute("SELECT transaction_type, amount_rupiah FROM (" + _effective_sql(conn) + ")" + _FILTER,
-                                _bounds(start_date, end_date))
+                                _bounds(start_date, end_date, calendar_zone))
             for kind, amount in rows:
                 if kind == "income":
                     income += amount
@@ -545,3 +568,16 @@ class TransactionStore:
                     expense += amount
                 count += 1
         return CashFlow(income, expense, income - expense, count)
+
+    def spending_by_category(self, *, start_date: str, end_date: str,
+                             calendar_zone: timezone = PONTIANAK) -> list[tuple[str, int]]:
+        params = _bounds(start_date, end_date, calendar_zone)
+        totals: dict[str, tuple[str, int]] = {}
+        with self._connection(snapshot=True) as conn:
+            rows = conn.execute("SELECT category, amount_rupiah FROM (" + _effective_sql(conn) + ")" + _FILTER
+                                + "AND transaction_type = 'expense'", params)
+            for category, amount in rows:
+                key = ' '.join(category.casefold().split())
+                label, total = totals.get(key, (category, 0))
+                totals[key] = (min(label, category), total + amount)
+        return sorted(totals.values(), key=lambda row: (-row[1], row[0]))

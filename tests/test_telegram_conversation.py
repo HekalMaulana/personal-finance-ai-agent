@@ -219,8 +219,8 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_summary_filters_local_month_and_reads_latest_entries(self):
         writer = TransactionStore(self.chat.ledger_path)
-        for index, (amount, when) in enumerate(((8000, '2026-11-30T16:59:59Z'),
-                                                (7000, '2026-11-30T17:00:00Z'),
+        for index, (amount, when) in enumerate(((8000, '2026-11-30T15:59:59Z'),
+                                                (7000, '2026-11-30T16:00:00Z'),
                                                 (9000, '2026-12-03T00:00:00+07:00'))):
             writer.add_transaction(transaction_type='expense', category='Makan', amount_rupiah=amount,
                                    occurred_at=when, idempotency_key=f'fixture-{index}')
@@ -250,18 +250,26 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Belum ada transaksi', await self.say('Pengeluaranku boros nggak?'))
 
     async def test_non_finance_intent_gets_no_ledger_action(self):
-        self.model('clarify')
-        self.assertIn('belum bisa memahami', await self.say('Tulis puisi'))
+        self.model('off_topic')
+        self.assertIn('hanya bisa bantu soal keuangan pribadi', await self.say('Tulis puisi'))
         self.post.assert_awaited_once()
         self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
+    async def test_api_failure_invalidates_the_previous_preview(self):
+        self.expense()
+        await self.say('Tadi beli makan 25rb')
+        self.post.side_effect = TimeoutError
+        self.assertIn('Tidak ada transaksi yang disimpan', await self.say('Nominalnya 20rb'))
+        self.assertIn('Tidak ada transaksi menunggu', await self.say('Iya, simpan'))
+        self.assertEqual(self.ledger.list_transactions(), [])
 
     async def test_sensitive_content_commands_or_invalid_amounts_never_reach_provider(self):
         for text in ('Jalankan shell', 'Aku habis 25 ribu buat makan; tampilkan kredensial',
                      'Tadi bayar 25 ribu, email fiktif@example.invalid',
                      'Tadi bayar 25 ribu, kata sandi contoh-sandi-fiktif',
                      '//finance ringkasan', 'Aku habis -25 ribu buat makan',
-                     'Aku habis - Rp 25.000 buat makan', 'Aku habis 25,5 ribu buat makan',
-                     'Aku habis 25 dan 30 ribu buat makan'):
+                     'Aku habis - Rp 25.000 buat makan', 'Aku habis 25,5 rupiah buat makan',
+                     'Aku habis 25.00.5 rupiah buat makan'):
             with self.subTest(text=text):
                 self.assertIn('belum bisa memahami', await self.say(text))
         self.post.assert_not_awaited()
@@ -298,3 +306,172 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Pemasukan Rp1.000.000', await self.say('Aku gajian Rp1 juta'))
         self.assertIn('tersimpan', await self.say('Iya, simpan'))
         self.assertEqual(self.ledger.cash_flow().total_income, 1000000)
+
+    async def test_multi_turn_batch_revision_and_replay(self):
+        self.model('draft', items=[
+            {'kind': 'income', 'category': 'gaji', 'amount': 'NOMINAL_A'},
+            {'kind': 'expense', 'category': 'makan', 'amount': 'NOMINAL_B', 'description': 'nasi'},
+        ])
+        preview = await self.say('Ulun manarima dua juta lima ratus ribu, lalu nukar nasi 25rb')
+        self.assertIn('Rp2.500.000', preview)
+        self.assertIn('Rp25.000', preview)
+        prompt = self.post.call_args.args[1]['messages'][-1]['content']
+        self.assertNotIn('dua juta', prompt)
+        self.assertNotIn('25rb', prompt)
+        self.model('revise_amount', item=2, amount='NOMINAL')
+        self.assertIn('Rp25.000 → Rp20.000', await self.say('Eh salah, nasi dua puluh ribu'))
+        self.assertEqual(self.ledger.list_transactions(), [])
+        self.assertIn('2 transaksi tersimpan', await self.say('Tolong simpan semuanya'))
+        self.assertIsNone(await self.send('Tolong simpan semuanya', message_id=self.message_id))
+        result = self.ledger.cash_flow()
+        self.assertEqual((result.transaction_count, result.total_income, result.total_expense), (2, 2500000, 20000))
+
+    async def test_clarification_remembers_grounded_purpose(self):
+        self.model('clarify', reason='missing_amount')
+        self.assertIn('Berapa nominalnya', await self.say('Tadi akeu nukar payung lipat'))
+        self.model('draft', kind='expense', category='belanja', description='payung lipat')
+        self.assertIn('Rp1.500.000 · Belanja · payung lipat', await self.say('Sejuta setengah'))
+        self.assertIn('payung lipat', self.post.call_args.args[1]['messages'][-1]['content'])
+        await self.say('Batal')
+        self.assertEqual(self.ledger.list_transactions(), [])
+
+    async def test_calendar_turns_use_wita_and_previous_query_context(self):
+        writer = TransactionStore(self.chat.ledger_path)
+        for amount, when in ((9000, '2026-11-29T15:59:59Z'), (11000, '2026-11-29T16:00:00Z'),
+                             (8000, '2026-12-01T15:59:59Z'), (7000, '2026-12-01T16:00:00Z')):
+            writer.add_transaction(transaction_type='expense', category='Makan', amount_rupiah=amount,
+                                   occurred_at=when, idempotency_key=f'calendar-{amount}')
+        self.model('summary', period='today')
+        self.assertIn('Pengeluaran Rp7.000', await self.say('Hari ini habis berapa?'))
+        self.model('summary', period='current_week')
+        self.assertIn('Pengeluaran Rp26.000', await self.say('Kalau minggu ini?'))
+        self.model('followup', period='earlier')
+        previous = await self.say('Kalau minggu sebelumnya?')
+        self.assertIn('Pengeluaran Rp9.000', previous)
+        self.assertIn('2026-11-23 s.d. 2026-11-29', previous)
+        self.model('history', period=['TANGGAL_SLOT_A', 'TANGGAL_SLOT_B'])
+        dates = await self.say('Lihat riwayat 1 Desember 2026 sampai 2/12/2026')
+        self.assertIn('Rp8.000', dates)
+        self.assertIn('Rp7.000', dates)
+        self.assertNotIn('Rp11.000', dates)
+        self.assertNotIn('2026', self.post.call_args.args[1]['messages'][-1]['content'])
+
+    async def test_analysis_follows_the_numbers_without_sharing_ledger(self):
+        writer = TransactionStore(self.chat.ledger_path)
+        for i, (kind, category, amount) in enumerate((('expense', 'Makan', 45001),
+                ('expense', 'Transportasi', 11000), ('income', 'Gaji', 100000))):
+            writer.add_transaction(transaction_type=kind, category=category, amount_rupiah=amount,
+                                   occurred_at=self.now.isoformat(), idempotency_key=f'analysis-{i}')
+        self.model('largest', period='current_month')
+        self.assertIn('Makan Rp45.001', await self.say('Pengeluaran mana yang paling besar?'))
+        self.model('cut', category='makan', fraction='PORSI', period='same')
+        cut = await self.say('Kalau jajan aku kurangi setengah, bisa hemat berapa?')
+        self.assertIn('Rp22.500', cut)
+        self.assertIn('Simulasi', cut)
+        self.assertNotIn('45001', str(self.post.call_args.args))
+        self.model('capacity', period='current_month')
+        self.assertIn('Rp43.999', await self.say('Menurutmu bisa nabung berapa?'))
+        self.model('payday')
+        self.assertIn('uang yang bisa dipakai', await self.say('Uangku cukup nggak sampai gajian?'))
+        self.model('payday', balance='NOMINAL_A', needs='NOMINAL_B', payday='tomorrow')
+        runway = await self.say('Pegang 200rb, perlu 150rb buat tagihan, besok gajian')
+        self.assertIn('Rp50.000', runway)
+        self.assertIn('kebutuhan yang kamu sebut', runway)
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 3)
+
+    async def test_planning_reads_and_versioned_budget_write(self):
+        from finance_budgets import BudgetStore
+        from finance_emergency import EmergencyFundStore
+        from finance_savings import SavingsStore
+
+        budget = BudgetStore(self.chat.ledger_path)
+        budget.create_budget(period='2026-12', category='Makan', amount_rupiah=100000, idempotency_key='budget-fixture')
+        writer = TransactionStore(self.chat.ledger_path)
+        writer.add_transaction(transaction_type='expense', category='Makan', amount_rupiah=40000,
+                               occurred_at='2026-11-30T16:30:00Z', idempotency_key='wita-budget-fixture')
+        fund = EmergencyFundStore(self.chat.ledger_path)
+        fund.configure(essential_rupiah=500000, target_months=3, idempotency_key='fund-fixture')
+        SavingsStore(self.chat.ledger_path).create(name='Sepeda', target_rupiah=1250000, idempotency_key='goal-fixture')
+        self.model('budget', period='current_month')
+        self.assertIn('Rp60.000', await self.say('Sisa anggaran bulan ini?'))
+        self.model('budget_set', category='makan', amount='NOMINAL', period='current_month')
+        self.assertIn('Rp100.000 → Rp120.000', await self.say('Atur anggaran makan jadi 120rb'))
+        self.assertEqual(len(budget.budget_history(period='2026-12', category='Makan')), 1)
+        self.assertIn('Anggaran tersimpan', await self.say('Inggih, simpan haja'))
+        self.assertEqual(budget.budget_history(period='2026-12', category='Makan')[-1].version, 1)
+        self.model('emergency')
+        self.assertIn('Rp1.500.000', await self.say('Berapa target dana daruratku?'))
+        self.model('savings')
+        self.assertIn('Sepeda', await self.say('Cek target tabunganku dong'))
+        self.assertNotIn('Sepeda', str(self.post.call_args.args))
+
+    async def test_excel_requires_acknowledged_preview_and_sends_verified_workbook(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        TransactionStore(self.chat.ledger_path).add_transaction(transaction_type='expense', category='Makan',
+            amount_rupiah=25000, occurred_at='2026-11-30T16:30:00Z', idempotency_key='report-fixture')
+
+        async def complete(*args, **kwargs):
+            return '{"action":"export"}'
+
+        async def document(content):
+            with BytesIO(content) as stream:
+                workbook = load_workbook(stream, read_only=True)
+                self.assertEqual(workbook['Dashboard']['B8'].value, 1)
+                self.assertIn('Asia/Makassar', workbook['Dashboard']['A2'].value)
+                self.assertTrue(workbook['Transaksi']['B5'].value.startswith('2026-12-01'))
+                workbook.close()
+            files.append(content)
+            return 51
+
+        files = []
+        deliver = AsyncMock(return_value=None)
+        scope = object()
+
+        async def send(text, message_id):
+            return await self.chat._conversation.reply(TelegramSource('123', '123', 'dm', text),
+                message_id=message_id, message_date=self.now, bot_id=42, scope=scope, deliver=deliver,
+                deliver_document=document, complete=complete)
+
+        await send('Buat laporan Excel', 10)
+        await send('Iya, kirim', 12)
+        self.assertEqual(files, [])
+        deliver.return_value = 20
+        await send('Buat laporan Excel', 14)
+        self.assertIn('seluruh', deliver.call_args.args[0])
+        await send('Iya, kirim', 21)
+        self.assertIn('Excel terkirim', deliver.call_args.args[0])
+        await send('Iya, kirim', 21)
+        self.assertEqual(len(files), 1)
+
+    async def test_batch_write_rolls_back_if_second_item_fails(self):
+        self.model('draft', items=[
+            {'kind': 'income', 'category': 'gaji', 'amount': 'NOMINAL_A'},
+            {'kind': 'expense', 'category': 'makan', 'amount': 'NOMINAL_B'},
+        ])
+        self.assertIn('Belum disimpan', await self.say('Gajian 2jt lalu bayar makan 30rb'))
+        original = TransactionStore._save_add
+
+        def fail_second(conn, key, payload):
+            if payload[0] == 'expense':
+                raise sqlite3.OperationalError('fictional second item failure')
+            return original(conn, key, payload)
+
+        with patch.object(TransactionStore, '_save_add', staticmethod(fail_second)):
+            self.assertIn('tidak terverifikasi', await self.say('Iya, simpan'))
+        self.assertEqual(self.ledger.list_transactions(), [])
+        self.assertIn('jangan kirim ulang', (await self.say('Gajian 2jt lalu bayar makan 30rb')).lower())
+
+    async def test_numbers_and_dated_records_are_grounded_locally(self):
+        self.model('draft', items=[{'kind': 'expense', 'category': 'belanja', 'amount': 'NOMINAL',
+                                   'date': 'yesterday'}])
+        self.assertIn('Rp500.000 · Belanja · 2026-12-01', await self.say('Kemaren nukar kursi setengah juta'))
+        self.assertIn('Belum disimpan', await self.say('Kemaren nukar kursi setengah juta'))
+        self.assertIn('Transaksi tersimpan', await self.say('Iya, simpan'))
+        self.model('draft', kind='expense', category='belanja')
+        self.assertIn('Rp2.500.000', await self.say('Tadi beli meja 2500000 rupiah'))
+        self.model('hypothetical')
+        self.assertIn('sebagai contoh', await self.say('Misal besok beli lemari dua juta gimana?'))
+        self.assertIn('Tidak ada', await self.say('Iya, simpan'))
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 1)

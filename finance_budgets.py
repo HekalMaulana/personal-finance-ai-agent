@@ -5,7 +5,7 @@ import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
 from unicodedata import normalize
@@ -237,14 +237,14 @@ class BudgetStore:
             )]
 
     def budget_summary(self, *, period: str, category: str | None = None,
-                       above_warning: bool = False) -> list[BudgetSummary]:
+                       above_warning: bool = False, calendar_zone: timezone = PONTIANAK) -> list[BudgetSummary]:
         """Return configured budgets; optionally select strictly over 90%."""
         period = _period(period)
         key = _category(category)[1] if category is not None else None
         if type(above_warning) is not bool:
             raise ValueError("above_warning harus boolean.")
         with self._connection() as conn:
-            return self._summarize(conn, period, key, above_warning)
+            return self._summarize(conn, period, key, above_warning, calendar_zone=calendar_zone)
 
     def reporting_snapshot(self) -> tuple[list[tuple[Transaction, int]], list[BudgetSummary]]:
         """Fetch effective detail and budgets from the same read-only SQLite snapshot."""
@@ -252,16 +252,19 @@ class BudgetStore:
             return rows, budgets
 
     @contextmanager
-    def reporting_connection(self) -> Iterator[tuple[sqlite3.Connection, list[tuple[Transaction, int]], list[BudgetSummary]]]:
+    def reporting_connection(self, *, calendar_zone: timezone = PONTIANAK
+                             ) -> Iterator[tuple[sqlite3.Connection, list[tuple[Transaction, int]], list[BudgetSummary]]]:
         """Allow the exporter to read additional planning metrics in the same snapshot."""
         with self._connection() as conn:
             rows = [(Transaction(**{key: row[key] for key in row.keys() if key != 'version'}), row['version'])
                     for row in conn.execute('SELECT * FROM (' + _effective_sql(conn) + ') ORDER BY occurred_at, id')]
-            yield conn, rows, self._summarize(conn, None, None, False, [row for row, _ in rows])
+            yield conn, rows, self._summarize(conn, None, None, False, [row for row, _ in rows],
+                                             calendar_zone=calendar_zone)
 
     @staticmethod
     def _summarize(conn: sqlite3.Connection, period: str | None, key: str | None,
-                   above_warning: bool, rows: list[Transaction] | None = None) -> list[BudgetSummary]:
+                   above_warning: bool, rows: list[Transaction] | None = None, *,
+                   calendar_zone: timezone = PONTIANAK) -> list[BudgetSummary]:
         if not _budget_schema_exists(conn):
             return []
         budgets = list(conn.execute(_CURRENT, {'period': period, 'category': key}))
@@ -275,7 +278,7 @@ class BudgetStore:
             ('expense',),
         )
         for occurred_at, category, amount in expenses:
-            month = datetime.fromisoformat(occurred_at).astimezone(PONTIANAK).isoformat()[:7]
+            month = datetime.fromisoformat(occurred_at).astimezone(calendar_zone).isoformat()[:7]
             pair = month, _category_key(category)
             if pair in configured:
                 spent[pair] += amount

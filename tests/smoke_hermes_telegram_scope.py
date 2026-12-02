@@ -108,6 +108,7 @@ def probe():
         last_message_id = 1000
         real_client = httpx.AsyncClient
         pause_next_request, request_started, release_request = (asyncio.Event() for _ in range(3))
+        documents = []
 
         async def complete(request):
             assert request.method == 'POST'
@@ -133,8 +134,12 @@ def probe():
             if 'Kalimat:' in prompt:
                 assert all(value not in prompt for value in ('25 ribu', '25000', '54321', '54.321'))
                 assert 'Klasifikasikan' in payload['messages'][0]['content']
-                proposal = ({'action': 'summary', 'period': 'current_month'} if 'berapa' in prompt
-                            else {'action': 'draft', 'kind': 'expense', 'category': 'makan'})
+                if 'excel' in prompt:
+                    proposal = {'action': 'export'}
+                elif 'berapa' in prompt:
+                    proposal = {'action': 'summary', 'period': 'current_month'}
+                else:
+                    proposal = {'action': 'draft', 'kind': 'expense', 'category': 'makan'}
                 msg['content'] = json.dumps(proposal)
             data = {'model': 'glm-5.1', 'choices': [{'finish_reason': 'stop', 'message': msg}]}
             return httpx.Response(200, stream=httpx.ByteStream(json.dumps(data).encode()))
@@ -152,6 +157,12 @@ def probe():
                 if 'Rp54.321' in text:
                     raise RuntimeError('fictional transport failure')
                 deliveries.append(attempts[-1])
+                last_message_id += 1
+                return SimpleNamespace(message_id=last_message_id)
+
+            async def send_document(self, *, chat_id, document, filename, protect_content):
+                nonlocal last_message_id
+                documents.append((chat_id, document, filename, protect_content))
                 last_message_id += 1
                 return SimpleNamespace(message_id=last_message_id)
 
@@ -439,6 +450,22 @@ def probe():
                 await natural('Bulan ini aku habis berapa?')
                 assert 'Pengeluaran Rp25.000' in deliveries[-1][1]
                 assert ledger.cash_flow().transaction_count == 1
+
+                # The workbook itself is independently opened and checked in unittest.
+                conversation = gateway._finance_conversation
+                assert conversation is not None
+                with patch.object(conversation, '_make_report', return_value=(b'fictional-xlsx-fixture', 1)) as export:
+                    await natural('Buat laporan Excel', uid=STRANGER)
+                    await natural('Iya, kirim')
+                    export.assert_not_called()
+                    await natural('Buat laporan Excel')
+                    assert 'seluruh' in deliveries[-1][1]
+                    export.assert_not_called()
+                    report_consent = await natural('Iya, kirim')
+                    await app.process_update(report_consent)
+                    export.assert_called_once_with()
+                    assert documents == [(OWNER, b'fictional-xlsx-fixture', 'laporan-keuangan.xlsx', True)]
+                    assert 'Excel terkirim' in deliveries[-1][1]
 
                 request_started.clear()
                 release_request.clear()

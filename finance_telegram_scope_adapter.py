@@ -131,13 +131,21 @@ class FinanceScopeTelegramAdapter(TelegramAdapter):
                                               parse_mode=None, disable_web_page_preview=True)
             return getattr(sent, 'message_id', None)
 
+        async def deliver_document(content):
+            if not ready():
+                return None
+            async with asyncio.timeout(25):
+                sent = await bot.send_document(chat_id=chat_id, document=content, filename='laporan-keuangan.xlsx',
+                                               protect_content=True)
+            return getattr(sent, 'message_id', None)
+
         try:
             if self._finance_conversation is not None and not text.lstrip().startswith('/'):
                 await self._finance_conversation.reply(
                     TelegramSource(str(uid), str(chat_id), 'dm', text),
                     message_id=getattr(raw, 'message_id', None), message_date=getattr(raw, 'date', None),
                     complete=self._finance_completion.complete, deliver=deliver, ready=ready,
-                    scope=app, bot_id=bot.id,
+                    scope=app, bot_id=bot.id, deliver_document=deliver_document,
                 )
             else:
                 await deliver(await reply_with_model(text, self._finance_completion.complete))
