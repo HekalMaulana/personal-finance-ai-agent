@@ -14,6 +14,14 @@ _INSTRUCTIONS = (
 )
 
 
+def _completion_request(prompt: str, instructions: str = _INSTRUCTIONS) -> dict:
+    return {
+        'model': _MODEL,
+        'messages': [{'role': 'system', 'content': instructions}, {'role': 'user', 'content': prompt}],
+        'tool_choice': 'none', 'stream': False, 'max_tokens': 1600,
+    }
+
+
 def _completion_text(payload: object) -> str | None:
     if not isinstance(payload, dict) or payload.get('model') != _MODEL:
         return None
@@ -56,11 +64,7 @@ class AbacusFinanceText:
             ) as client:
                 async with client.stream('POST', _ENDPOINT, headers={
                     'Authorization': f'Bearer {key}', 'Accept-Encoding': 'identity',
-                }, json={
-                    'model': _MODEL,
-                    'messages': [{'role': 'system', 'content': _INSTRUCTIONS}, {'role': 'user', 'content': prompt}],
-                    'tool_choice': 'none', 'stream': False, 'max_tokens': 1600,
-                }) as response:
+                }, json=_completion_request(prompt)) as response:
                     response.raise_for_status()
                     if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                         return None

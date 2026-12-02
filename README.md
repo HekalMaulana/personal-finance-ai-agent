@@ -132,6 +132,8 @@ The maintainer reports that Lesson 8A runs on an Ubuntu 24.04 VPS. The single-us
 
 **Lesson 8B tester mode is superseded.** The dedicated runner keeps the restricted Hermes v0.23.4 adapter lifecycle but now accepts exactly one Telegram ID. Only allowlisted education and fictional analysis commands call GLM through Abacus.AI for text; exact arithmetic stays local. The bot exposes no agent, tools, sessions, ledger, or reports. [See the offline verification and live limitations](docs/deployment/telegram.md#single-user-telegram-with-glm).
 
+**Natural-language finance — offline fixture only.** `finance_telegram_conversation.py` tests Indonesian transaction drafts, explicit confirmation, cancellation, draft amount changes, and monthly summaries and advice against a disposable fictional ledger. It uses the existing GLM/Abacus request format with a simulated response; no model or Telegram connection is made. The live runner is unchanged and still has no ledger access. For the targeted suite, append `-p test_telegram_conversation.py` to the command below.
+
 ## Testing
 
 From the clone with the reporting dependency installed:
