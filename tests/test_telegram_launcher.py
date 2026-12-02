@@ -1,12 +1,13 @@
 """Offline launcher checks: no real Telegram, Abacus, or private profile."""
 import asyncio
+import builtins
 from contextlib import contextmanager
 import io
 import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -34,24 +35,32 @@ class LauncherTests(unittest.TestCase):
             config = SimpleNamespace(platforms={'telegram': SimpleNamespace(token=secrets['TELEGRAM_BOT_TOKEN'])})
             runner = SimpleNamespace(start=AsyncMock(return_value=True), stop=AsyncMock(), adapters={})
             factory = Mock(return_value=runner)
-            scope = SimpleNamespace()
-            scope.load_env_file = Mock(return_value=secrets)
-            scope.set_secret_scope = Mock(return_value=object())
-            scope.reset_secret_scope = Mock()
-            constants = SimpleNamespace()
-            constants.account_default_hermes_home = lambda: home.parent / 'default'
-            constants.get_hermes_home = lambda: home
-            gateway = SimpleNamespace()
-            gateway.load_gateway_config = Mock(return_value=config)
-            gateway.Platform = SimpleNamespace(TELEGRAM='telegram')
-            adapter = SimpleNamespace()
-            adapter.FinanceScopeGatewayRunner = factory
-            adapter.telegram_deps_present = lambda: True
+            scope = ModuleType('agent.secret_scope')
+            vars(scope).update(load_env_file=Mock(return_value=secrets),
+                               set_secret_scope=Mock(return_value=object()), reset_secret_scope=Mock())
+            constants = ModuleType('hermes_constants')
+            vars(constants).update(account_default_hermes_home=lambda: home.parent / 'default',
+                                   get_hermes_home=lambda: home)
+            gateway = ModuleType('gateway.config')
+            vars(gateway).update(load_gateway_config=Mock(return_value=config),
+                                 Platform=SimpleNamespace(TELEGRAM='telegram'))
+            adapter = ModuleType('finance_telegram_scope_adapter')
+            vars(adapter).update(FinanceScopeGatewayRunner=factory, telegram_deps_present=lambda: True)
             modules = {'agent.secret_scope': scope, 'hermes_constants': constants,
                        'gateway.config': gateway, 'finance_telegram_scope_adapter': adapter}
-            with patch.dict(os.environ, {'HERMES_HOME': str(home)}, clear=True), patch.dict(sys.modules, modules):
-                yield SimpleNamespace(home=home, secrets=secrets, config=config, runner=runner,
-                                      factory=factory, scope=scope, gateway=gateway, adapter=adapter)
+            previous = {name: sys.modules[name] for name in modules if name in sys.modules}
+            with patch.dict(os.environ, {'HERMES_HOME': str(home)}, clear=True):
+                sys.modules.update(modules)
+                try:
+                    yield SimpleNamespace(home=home, secrets=secrets, config=config, runner=runner,
+                                          factory=factory, scope=scope, gateway=gateway, adapter=adapter)
+                finally:
+                    # Restore only our stubs; dropping new imports would reload native dependencies.
+                    for name in modules:
+                        if name in previous:
+                            sys.modules[name] = previous[name]
+                        else:
+                            sys.modules.pop(name, None)
 
     def test_preflight_selects_only_specific_runner_without_starting(self):
         with self.runtime() as fixture, patch('sys.stdout', new_callable=io.StringIO):
@@ -61,14 +70,61 @@ class LauncherTests(unittest.TestCase):
             fixture.runner.start.assert_not_awaited()
             fixture.scope.reset_secret_scope.assert_called_once()
 
-    def test_preflight_with_ledger_detects_missing_reporting_dependency(self):
+    def test_ledger_startup_and_preflight_fail_safely_without_excel_dependency(self):
+        for flags in ([], ['--preflight']):
+            with (self.subTest(flags=flags), self.runtime() as f, patch.dict(sys.modules, {'openpyxl': None}),
+                  patch('sys.stderr', new_callable=io.StringIO) as err, patch.object(launcher, 'serve') as serve):
+                path = self.fictional_ledger(f.home.parent / 'ledger')
+                self.assertEqual(launcher.main(['--ledger-path', str(path), *flags]), 1)
+                self.assertIn('finance_excel:dependency', err.getvalue())
+                self.assertIn('openpyxl', err.getvalue())
+                self.assertNotIn(str(path), err.getvalue())
+                f.factory.assert_not_called()
+                serve.assert_not_awaited()
+
+    def test_ledger_initializes_excel_before_hermes_in_both_modes(self):
+        from finance_reporting import reporting_available
+
+        import_module = builtins.__import__
+        for flags in ([], ['--preflight']):
+            with self.subTest(flags=flags), self.runtime() as f:
+                path = self.fictional_ledger(f.home.parent / 'ledger')
+                hermes_started = excel_ready = False
+
+                def import_in_order(name, *args, **kwargs):
+                    nonlocal hermes_started, excel_ready
+                    if name == 'hermes_constants':
+                        hermes_started = True
+                    # Model the reported order sensitivity without needing the VPS runtime.
+                    if name.startswith('openpyxl') and hermes_started and not excel_ready:
+                        raise ImportError('fixture: first Excel import after Hermes initialization')
+                    result = import_module(name, *args, **kwargs)
+                    if name == 'openpyxl.chart.data_source' and not hermes_started:
+                        excel_ready = True
+                    return result
+
+                ready_in_worker = []
+
+                async def serve_offline(runner):
+                    self.assertIs(runner, f.runner)
+                    ready_in_worker.append(await asyncio.to_thread(reporting_available))
+
+                with (patch('builtins.__import__', side_effect=import_in_order),
+                      patch.object(launcher, 'serve', side_effect=serve_offline) as serve,
+                      patch('sys.stdout', new_callable=io.StringIO), patch('sys.stderr', new_callable=io.StringIO)):
+                    self.assertEqual(launcher.main(['--ledger-path', str(path), *flags]), 0)
+                self.assertTrue(excel_ready)
+                self.assertTrue(hermes_started)
+                if flags:
+                    serve.assert_not_awaited()
+                else:
+                    self.assertEqual(ready_in_worker, [True])
+
+    def test_no_ledger_does_not_require_excel(self):
         with (self.runtime() as f, patch.dict(sys.modules, {'openpyxl': None}),
-              patch('sys.stderr', new_callable=io.StringIO) as err):
-            path = self.fictional_ledger(f.home.parent / 'ledger')
-            self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
-            self.assertIn('openpyxl', err.getvalue())
-            self.assertNotIn(str(path), err.getvalue())
-            f.runner.start.assert_not_awaited()
+              patch('sys.stdout', new_callable=io.StringIO)):
+            self.assertEqual(launcher.main(['--preflight']), 0)
+            f.factory.assert_called_once_with(f.config)
 
     def test_explicit_ledger_passed_to_runner_without_modifying_it(self):
         for preflight in (False, True):

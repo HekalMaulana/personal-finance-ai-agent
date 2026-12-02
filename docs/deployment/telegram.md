@@ -210,8 +210,10 @@ python -B finance_telegram_launcher.py --ledger-path "/path/to/private/fictional
 ```
 
 Preflight validates the runner and, if supplied, the ledger path, access and SQLite
-header without modifying the file or connecting. With a ledger, it also checks that `openpyxl` loads in that interpreter;
-it does not check SQLite integrity or the Telegram upload endpoint. If the dependency check fails, the operator can run
+header without modifying the file or connecting. With a ledger, both preflight and normal startup load Excel dependencies
+in the launcher's interpreter before importing Hermes. No manual preload is needed. If `openpyxl` cannot load,
+the launcher exits before starting the gateway; mode without a ledger does not need Excel.
+Preflight does not check SQLite integrity or the Telegram upload endpoint. If the dependency check fails, the operator can run
 `/path/to/hermes/venv/bin/python -m pip install -r requirements-reporting.txt` and rerun preflight with the same interpreter
 and a fictional ledger. Do not use a different Python or bare `pip`. Runtime Excel diagnostics emit fixed
 `finance_excel:*` categories for dependency, workbook validation, ledger/temp I/O, limits or generation/delivery failures;

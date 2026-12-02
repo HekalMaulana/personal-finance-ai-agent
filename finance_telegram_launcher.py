@@ -9,6 +9,10 @@ import stat
 import sys
 
 
+class _ExcelDependencyUnavailable(RuntimeError):
+    """The launcher cannot initialize Excel in this interpreter."""
+
+
 def _private_ledger(path: Path, project: Path) -> Path:
     if (not path.is_absolute() or path.is_relative_to(project) or path.resolve(strict=True) != path
             or (os.name == 'nt' and (path.drive.startswith('\\\\') or ':' in path.name))):
@@ -66,6 +70,13 @@ def private_runner(ledger_path: Path | None = None):
            for key, value in os.environ.items()):
         raise ValueError('Use only the private profile configuration')
 
+    if ledger_path is not None:
+        # Initialize the XLSX imports before Hermes, not for the first time in a DM.
+        from finance_reporting import reporting_available
+
+        if not reporting_available():
+            raise _ExcelDependencyUnavailable
+
     from hermes_constants import account_default_hermes_home, get_hermes_home
     if home == account_default_hermes_home().resolve() or home != Path(get_hermes_home()).resolve():
         raise ValueError('A dedicated private profile is required')
@@ -121,18 +132,15 @@ def main(argv=None):
     try:
         with private_runner(args.ledger_path) as runner:
             if args.preflight:
-                if args.ledger_path is not None:
-                    from finance_reporting import reporting_available
-
-                    if not reporting_available():
-                        print('Finance-only preflight: Excel unavailable; install requirements-reporting.txt '
-                              'in the Python environment that runs this launcher.', file=sys.stderr)
-                        print('finance_excel:dependency (openpyxl import failed)', file=sys.stderr)
-                        return 1
                 print('Finance-only preflight OK; no connection started.')
             else:
                 asyncio.run(serve(runner))
         return 0
+    except _ExcelDependencyUnavailable:
+        print('Finance-only launcher: Excel unavailable; install requirements-reporting.txt '
+              'in the Python environment that runs this launcher.', file=sys.stderr)
+        print('finance_excel:dependency (openpyxl import failed)', file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print('Finance-only launcher stopped.')
         return 130
