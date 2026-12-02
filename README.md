@@ -120,7 +120,7 @@ The maintainer reports that Lesson 8A runs on an Ubuntu 24.04 VPS. The single-us
 
 ## Telegram Integration
 
-**Single-user; ledger access disabled.** The [restricted Telegram runner](docs/deployment/telegram.md#single-user-telegram-with-glm) admits only the privately configured primary user's DM. The VPS/GitHub operator does not use the bot. Use the local CLI for all ledger operations. Live Telegram and Abacus.AI delivery, production isolation, and financial confirmation acceptance are not verified.
+**Single-user; live ledger access disabled.** The [restricted Telegram runner](docs/deployment/telegram.md#single-user-telegram-with-glm) admits only the privately configured primary user's DM. The VPS/GitHub operator does not use the bot. Outside the offline fixture, use the local CLI for ledger operations. Live Telegram and Abacus.AI delivery and production isolation are not verified.
 
 **Lesson 7B — bound confirmation, offline only.** `finance_telegram.py` validates and previews fictional income or expenses, then binds confirmation to the same owner/private chat, operation ID and preview digest. The SQLite journal expires pending actions after five minutes and commits the ledger entry and audit state together. Test it with `-p test_telegram_actions.py` added to the commands below. [See the offline example and security audit](docs/deployment/telegram.md#lesson-7b-offline-bound-confirmation). Hermes has sender metadata inside the gateway, but the skill-to-shell path is not an authorization boundary. Telegram ledger reads, writes, corrections, and Excel delivery remain disabled.
 
@@ -132,7 +132,7 @@ The maintainer reports that Lesson 8A runs on an Ubuntu 24.04 VPS. The single-us
 
 **Lesson 8B tester mode is superseded.** The dedicated runner keeps the restricted Hermes v0.23.4 adapter lifecycle but now accepts exactly one Telegram ID. Only allowlisted education and fictional analysis commands call GLM through Abacus.AI for text; exact arithmetic stays local. The bot exposes no agent, tools, sessions, ledger, or reports. [See the offline verification and live limitations](docs/deployment/telegram.md#single-user-telegram-with-glm).
 
-**Natural-language finance — offline fixture only.** `finance_telegram_conversation.py` tests Indonesian transaction drafts, explicit confirmation, cancellation, draft amount changes, and monthly summaries and advice against a disposable fictional ledger. It uses the existing GLM/Abacus request format with a simulated response; no model or Telegram connection is made. The live runner is unchanged and still has no ledger access. For the targeted suite, append `-p test_telegram_conversation.py` to the command below.
+**Natural-language finance — runner integration verified offline.** With an explicitly supplied fictional ledger, `FinanceScopeGatewayRunner` uses the existing Abacus/GLM client to classify Indonesian messages into validated actions. Drafts, cancellation, amount changes, confirmation and idempotent writes, monthly summaries, and advice use the existing financial engine. The [offline smoke](docs/deployment/telegram.md#natural-language-finance-offline-integration) uses mocked Telegram and Abacus HTTP and checks ledger readback. The live launcher still runs without a ledger; deployment and live acceptance are pending.
 
 ## Testing
 

@@ -148,6 +148,14 @@ Start with `/finance bantuan`. `/finance edukasi dana-darurat` accepts the exact
 
 Run `python -B -m unittest discover -s tests -p 'test_telegram*.py' -q` with the project interpreter. With the existing Hermes interpreter and upstream `v0.23.4` source, run `python -B tests/smoke_hermes_telegram_scope.py --hermes-source PATH_TO_HERMES_0_23_4`. The probe exercises actual adapter lifecycle with Telegram SDK/Bot API stand-ins and mocked Abacus HTTP, including early DMs, fatal polling recovery after explicit `start()`, and shutdown. Adapter replacements within the same runner share Hermes transport claims, so an in-flight completion is not submitted again if its update is replayed during replacement. This does not guarantee deduplication across process crashes or redelivery by Telegram. No live launcher, credentials changes, supervisor, VPS deployment, or live provider access is included. Keep all Telegram financial operations disabled until separately approved live acceptance and verifiable confirmation.
 
+### Natural-language finance: offline integration
+
+The offline probe supplies a disposable ledger explicitly with `FinanceScopeGatewayRunner(config, ledger_path=fictional_ledger)`. The live launcher passes no ledger. Chat, YAML and environment variables cannot select a ledger. The owner-only DM route uses the same Abacus client and model; only recognized terms, a nominal placeholder and whether a draft exists reach GLM. No amounts, IDs or ledger results are sent. The model proposes JSON actions; the existing financial engine validates data, computes summaries, and persists confirmed transactions.
+
+A preview must be acknowledged by the active Telegram client before a newer, explicit owner confirmation can save it. The five-minute window and adapter replacement invalidate stale drafts. Draft revisions require a new preview. The engine reuses one idempotency key for the initiating message (bot, owner and message ID) and reads back the record before reporting success. This does not make transport delivery receipts durable or validate production isolation.
+
+Run `python -B tests/smoke_hermes_telegram_scope.py` with the installed Hermes interpreter. It uses SDK-shaped mocked updates, mocked Abacus HTTP and one isolated fictional SQLite ledger to verify authorization, blocked input, delivered-preview confirmation, failed delivery, adapter replacement, summary and replay. It makes no live Telegram or model call. Do not activate Telegram ledger access without separate live acceptance and deployment approval.
+
 ### Lesson 8C: minimal foreground launcher
 
 `finance_telegram_launcher.py` explicitly constructs the existing

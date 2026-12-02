@@ -12,7 +12,9 @@ from gateway.platforms.base import SendResult
 from gateway.run_adapters import GatewayAdapterLifecycleMixin
 from plugins.platforms.telegram.adapter import TelegramAdapter, telegram_deps_present
 
+from finance_telegram import TelegramSource
 from finance_telegram_abacus import AbacusFinanceText
+from finance_telegram_conversation import FinanceConversation
 from finance_telegram_scope import reply_with_model
 
 log = logging.getLogger(__name__)
@@ -34,12 +36,14 @@ def _validate_transport(config):
 
 
 class FinanceScopeTelegramAdapter(TelegramAdapter):
-    def __init__(self, config, *, owner_id: int, api_key: str | None = None):
+    def __init__(self, config, *, owner_id: int, api_key: str | None = None,
+                 conversation: FinanceConversation | None = None):
         _validate_owner(owner_id)
         _validate_transport(config)
         super().__init__(config)
         self._finance_owner_id = owner_id
         self._finance_completion = AbacusFinanceText(api_key)
+        self._finance_conversation = conversation
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         _validate_transport(self.config)
@@ -108,19 +112,35 @@ class FinanceScopeTelegramAdapter(TelegramAdapter):
                     'business_connection_id', 'guest_query_id', 'message_thread_id', 'reply_to_message',
                     'external_reply', 'quote')) or type(text) is not str):
             return
-        bot = self._reply_bot(context.application)
+        app = context.application
+        bot = self._reply_bot(app)
         if bot is None:
             self._fail_update_preparation()
             return
-        # No agent, session, tools or ledger. Mark handoff before attempting a provider call.
+        # Mark handoff before calling the bounded model or the finance engine. No generic dispatch.
         self._accept_update()
-        try:
-            reply = await reply_with_model(text, self._finance_completion.complete)
-            if self._reply_bot(context.application) is not bot:
-                return  # The old Bot API client may have retired while GLM was responding.
+
+        def ready():
+            return self._reply_bot(app) is bot
+
+        async def deliver(reply):
+            if not ready():
+                return None
             async with asyncio.timeout(5):
-                await bot.send_message(chat_id=chat_id, text=reply,
-                                       parse_mode=None, disable_web_page_preview=True)
+                sent = await bot.send_message(chat_id=chat_id, text=reply,
+                                              parse_mode=None, disable_web_page_preview=True)
+            return getattr(sent, 'message_id', None)
+
+        try:
+            if self._finance_conversation is not None and not text.lstrip().startswith('/'):
+                await self._finance_conversation.reply(
+                    TelegramSource(str(uid), str(chat_id), 'dm', text),
+                    message_id=getattr(raw, 'message_id', None), message_date=getattr(raw, 'date', None),
+                    complete=self._finance_completion.complete, deliver=deliver, ready=ready,
+                    scope=app, bot_id=bot.id,
+                )
+            else:
+                await deliver(await reply_with_model(text, self._finance_completion.complete))
         except Exception:
             log.warning('Finance scope reply delivery unverified')
 
@@ -130,7 +150,7 @@ class FinanceScopeGatewayRunner(GatewayAdapterLifecycleMixin):
 
     _platform_lock_takeover_on_start = False
 
-    def __init__(self, config):
+    def __init__(self, config, *, ledger_path=None):
         enabled = {platform for platform, value in config.platforms.items() if value.enabled}
         if config.multiplex_profiles is not False or enabled != {Platform.TELEGRAM}:
             raise ValueError('Finance scope requires one private profile with only Telegram enabled')
@@ -141,6 +161,9 @@ class FinanceScopeGatewayRunner(GatewayAdapterLifecycleMixin):
         _validate_owner(owner_id)
         _validate_transport(telegram)
         self._finance_owner_id = owner_id
+        # Only an explicit trusted caller can attach a ledger. The live launcher supplies none.
+        self._finance_conversation = (FinanceConversation(owner_id, ledger_path)
+                                      if ledger_path is not None else None)
         self.config = config
         self.adapters = {}
         self._lifecycle_lock = asyncio.Lock()
@@ -151,7 +174,8 @@ class FinanceScopeGatewayRunner(GatewayAdapterLifecycleMixin):
         if platform != Platform.TELEGRAM or not telegram_deps_present():
             return None
         adapter = FinanceScopeTelegramAdapter(config, owner_id=self._finance_owner_id,
-                                              api_key=get_scoped_secret('ABACUS_API_KEY'))
+                                              api_key=get_scoped_secret('ABACUS_API_KEY'),
+                                              conversation=self._finance_conversation)
         # Hermes v0.23.4 polling claims are keyed by bot and update ID. Keep the same
         # maps for this runner: a long completion may outlive a retired adapter's stop.
         adapter._seen_update_ids = self._telegram_seen_updates

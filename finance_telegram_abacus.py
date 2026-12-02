@@ -50,7 +50,7 @@ class AbacusFinanceText:
     def __init__(self, api_key: str | None):
         self._api_key = api_key
 
-    async def complete(self, prompt: str) -> str | None:
+    async def complete(self, prompt: str, *, instructions: str = _INSTRUCTIONS) -> str | None:
         key = self._api_key
         if type(key) is not str or not re.fullmatch(r'[\x21-\x7e]{1,1024}', key):
             return None
@@ -64,7 +64,7 @@ class AbacusFinanceText:
             ) as client:
                 async with client.stream('POST', _ENDPOINT, headers={
                     'Authorization': f'Bearer {key}', 'Accept-Encoding': 'identity',
-                }, json=_completion_request(prompt)) as response:
+                }, json=_completion_request(prompt, instructions)) as response:
                     response.raise_for_status()
                     if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                         return None

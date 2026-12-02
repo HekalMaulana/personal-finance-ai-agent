@@ -1,4 +1,4 @@
-"""Offline-only conversation harness. No live gateway, credentials or network client."""
+"""Structured finance conversation shared with the disposable offline fixture."""
 import asyncio
 import json
 import re
@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from finance_storage import PONTIANAK, TransactionStore, _add_payload, _amount
 from finance_telegram import TelegramSource, _TTL_SECONDS
@@ -36,10 +36,9 @@ _AMOUNT = re.compile(r'(?<![\w.,+\-])(?:rp\s*)?([0-9]{1,15}(?:[.,][0-9]{1,3})*)'
                      r'(?:\s*(ribu|rb|juta|jt))?(?!\w|[.,][0-9])')
 _CONFIRM = {'iya, simpan', 'iya simpan', 'ya, simpan', 'ya simpan', 'simpan', 'simpan sekarang'}
 _CANCEL = {'batal', 'batalkan', 'jangan simpan', 'tidak, batal', 'nggak jadi', 'tidak jadi'}
-_LABEL = 'Simulasi — data fiktif. '
 _UNCLEAR = 'Saya belum bisa memahami permintaan itu. Sebutkan satu transaksi, nominal dan kategori, atau tanyakan ringkasan bulan ini.'
 _INSTRUCTIONS = (
-    'Klasifikasikan satu kalimat keuangan fiktif bahasa Indonesia. Balas hanya satu objek JSON. '
+    'Klasifikasikan satu kalimat keuangan bahasa Indonesia. Balas hanya satu objek JSON. '
     'Untuk transaksi yang terjadi, respons {"action":"draft","kind":"expense"|"income",'
     '"category":"makan"|"transportasi"|"belanja"|"tagihan"|"gaji"|"bonus"|"lainnya"}. '
     'Pilih kategori hanya jika ada di kalimat; NOMINAL adalah placeholder. '
@@ -90,39 +89,26 @@ class _Draft:
                 'Balas “Iya, simpan” untuk mencatat atau “Batal”.')
 
 
-class FictionalFinanceConversation:
-    """Trust only a local harness caller and an offline provider double.
+class FinanceConversation:
+    """Validated finance turns for one owner and one explicitly supplied ledger."""
 
-    Always creates a new disposable ledger. Do not mount in the gateway or pass a real transport.
-    """
-
-    def __init__(self, owner_id, post, *, clock=lambda: datetime.now(PONTIANAK), steady=time.monotonic):
+    def __init__(self, owner_id, ledger_path, *, clock=lambda: datetime.now(PONTIANAK), steady=time.monotonic):
         if not _owner_id(owner_id):
-            raise ValueError('Expected a single fictional owner ID')
+            raise ValueError('Expected a single owner ID')
         self._owner = str(owner_id)
-        self._post = post
         self._clock = clock
         self._steady = steady
         self._lock = asyncio.Lock()
         self._last_message = 0
         self._draft = None
         self._uncertain = False
-        self._temp = TemporaryDirectory(prefix='finance-conversation-')
-        self.ledger_path = Path(self._temp.name).resolve() / 'fictional.db'
-        try:
-            self._store = TransactionStore(self.ledger_path)
-            self._reader = TransactionStore(self.ledger_path, read_only=True)
-        except Exception:
-            self._temp.cleanup()
-            raise
+        self._scope = None
+        self._preview_id = 0
+        self._store = TransactionStore(ledger_path, defer_init=True)
+        self._reader = TransactionStore(ledger_path, read_only=True)
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self._temp.cleanup()
-
-    async def reply(self, source, *, message_id):
+    async def reply(self, source, *, message_id, complete, message_date=None,
+                    deliver=None, ready=lambda: True, scope=None, bot_id=0):
         if (type(source) is not TelegramSource or type(source.user_id) is not str
                 or type(source.chat_id) is not str or type(source.chat_type) is not str or source.user_id != self._owner
                 or source.chat_id != self._owner or source.chat_type != 'dm'
@@ -131,18 +117,41 @@ class FictionalFinanceConversation:
                 or not all(c.isprintable() for c in source.message_text)):
             return None
         async with self._lock:
-            if message_id <= self._last_message:
+            if not ready() or message_id <= self._last_message:
                 return None
+            now = self._clock()
+            if deliver is not None and (not _owner_id(bot_id) or not isinstance(message_date, datetime)
+                    or message_date.utcoffset() is None
+                    or not timedelta(0) <= now - message_date < timedelta(seconds=_TTL_SECONDS)):
+                return None
+            if self._scope is not scope:
+                self._scope = scope
+                self._draft = None
+                self._preview_id = 0
             self._last_message = message_id
-            return _LABEL + await self._turn(source.message_text.lower().strip())
+            key = str(uuid5(NAMESPACE_URL, f'finance-telegram:{bot_id}:{self._owner}:{message_id}'))
+            text = await self._turn(source.message_text.lower().strip(), complete=complete,
+                                    occurred_at=message_date or now, key=key,
+                                    can_confirm=message_id > self._preview_id, ready=ready)
+            if deliver is None:
+                self._preview_id = message_id
+                return text
+            # A draft is only confirmable after the active Bot API client acknowledges its preview.
+            pending, self._draft = self._draft, None
+            if not ready():
+                return None
+            preview_id = await deliver(text)
+            if pending and _owner_id(preview_id) and preview_id > message_id and ready():
+                self._draft, self._preview_id = pending, preview_id
+            return None
 
-    async def _turn(self, text):
+    async def _turn(self, text, *, complete, occurred_at, key, can_confirm, ready):
         draft, self._draft = self._draft, None
         if draft is not None and not self._steady() < draft.expires:
             draft = None
         decision = text.rstrip('.!')
         if decision in _CONFIRM:
-            return self._save(draft) if draft else 'Tidak ada transaksi menunggu konfirmasi.'
+            return self._save(draft) if draft and can_confirm else 'Tidak ada transaksi menunggu konfirmasi.'
         if decision in _CANCEL:
             return 'Draf dibatalkan; tidak disimpan.' if draft else 'Tidak ada transaksi untuk dibatalkan.'
         parsed = _tokens(text)
@@ -154,12 +163,11 @@ class FictionalFinanceConversation:
             async with asyncio.timeout(10):
                 context = 'Draf aktif.' if draft else 'Tidak ada draf aktif.'
                 punctuation = '?' if '?' in text else '.'
-                body = _completion_request(f'{context} Kalimat: {sentence}{punctuation}', _INSTRUCTIONS)
-                raw = _completion_text(await self._post(_ENDPOINT, body))
+                raw = await complete(f'{context} Kalimat: {sentence}{punctuation}', instructions=_INSTRUCTIONS)
             proposal = json.loads(raw, object_pairs_hook=_unique_object) if raw else None
         except Exception:
             return 'Respons GLM tidak tersedia atau tidak valid. Tidak ada transaksi yang disimpan.'
-        if type(proposal) is not dict:
+        if not ready() or type(proposal) is not dict:
             return _UNCLEAR
         action = proposal.get('action')
         terms = set(words)
@@ -184,7 +192,7 @@ class FictionalFinanceConversation:
                 amount = _amount(amount)
             except ValueError:
                 return _UNCLEAR
-            self._draft = replace(draft, amount=amount, key=str(uuid4()), expires=self._steady() + _TTL_SECONDS)
+            self._draft = replace(draft, amount=amount, expires=self._steady() + _TTL_SECONDS)
             return f'Koreksi {_rupiah(draft.amount)} → {_rupiah(amount)}. {self._draft.preview()}'
         if (action != 'draft' or proposal.keys() != {'action', 'kind', 'category'}
                 or type(proposal['kind']) is not str or type(proposal['category']) is not str):
@@ -193,12 +201,12 @@ class FictionalFinanceConversation:
         indicated = {kind for kind, signals in (('expense', _EXPENSE), ('income', _INCOME)) if terms & signals}
         if indicated != {kind} or terms & _REVISION or (terms & _CATEGORIES.keys()) != {category}:
             return _UNCLEAR
-        now = self._clock().astimezone(PONTIANAK).isoformat(timespec='microseconds')
+        now = occurred_at.astimezone(PONTIANAK).isoformat(timespec='microseconds')
         try:
             kind, amount, category, _, now = _add_payload(kind, amount, _CATEGORIES[category], None, now)
         except ValueError:
             return _UNCLEAR
-        self._draft = _Draft(kind, amount, category, now, str(uuid4()), self._steady() + _TTL_SECONDS)
+        self._draft = _Draft(kind, amount, category, now, key, self._steady() + _TTL_SECONDS)
         return self._draft.preview()
 
     def _summary(self, *, previous, advice):
@@ -210,7 +218,7 @@ class FictionalFinanceConversation:
         try:
             result = self._reader.cash_flow(start_date=start.isoformat(), end_date=end.isoformat())
         except (OSError, sqlite3.Error, ValueError):
-            return 'Ringkasan ledger fiktif tidak tersedia.'
+            return 'Ringkasan ledger tidak tersedia.'
         if not result.transaction_count:
             return f'Belum ada transaksi tercatat pada {period}.'
         summary = (f'{period}. Pengeluaran {_rupiah(result.total_expense)}; '
@@ -246,3 +254,31 @@ class FictionalFinanceConversation:
                         f'{draft.occurred_at}. ID: {record["id"]}.')
         self._uncertain = True
         return f'Penyimpanan tidak terverifikasi. Jangan kirim ulang. Referensi: {draft.key}.'
+
+
+class FictionalFinanceConversation:
+    """Always creates a disposable ledger and uses an offline provider double."""
+
+    def __init__(self, owner_id, post, **clocks):
+        self._post = post
+        self._temp = TemporaryDirectory(prefix='finance-conversation-')
+        self.ledger_path = Path(self._temp.name).resolve() / 'fictional.db'
+        try:
+            self._conversation = FinanceConversation(owner_id, self.ledger_path, **clocks)
+            TransactionStore(self.ledger_path)
+        except Exception:
+            self._temp.cleanup()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._temp.cleanup()
+
+    async def reply(self, source, *, message_id):
+        async def complete(prompt, *, instructions):
+            return _completion_text(await self._post(_ENDPOINT, _completion_request(prompt, instructions)))
+
+        reply = await self._conversation.reply(source, message_id=message_id, complete=complete)
+        return f'Simulasi — data fiktif. {reply}' if reply is not None else None

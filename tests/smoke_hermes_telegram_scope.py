@@ -5,7 +5,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -19,9 +19,16 @@ def probe():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     with asyncio.Runner() as runner:
         runner.get_loop()  # Windows may open a private loopback socketpair here.
-        forbidden_io = []
+        forbidden_io, ledger_connections = [], []
+        fictional_ledger = Path(os.environ['HERMES_HOME']).resolve() / 'fictional.db'
+        allow_ledger = False
 
         def offline(event, args):
+            if event == 'sqlite3.connect' and allow_ledger and args[0] in (
+                    str(fictional_ledger), fictional_ledger.as_uri() + '?mode=ro',
+                    fictional_ledger.as_uri() + '?mode=rw'):
+                ledger_connections.append(args[0])
+                return
             if event in {'subprocess.Popen', 'os.system', 'sqlite3.connect'} or (
                     event.startswith('socket.') and event not in {'socket.__new__', 'socket.gethostname'}):
                 forbidden_io.append(event)
@@ -33,6 +40,7 @@ def probe():
         from gateway.run_adapters import GatewayAdapterLifecycleMixin
         from plugins.platforms.telegram import adapter as telegram_module
         from plugins.platforms.telegram.adapter import TelegramAdapter
+        from finance_storage import TransactionStore
         from finance_telegram_scope_adapter import FinanceScopeGatewayRunner, FinanceScopeTelegramAdapter
         import httpx  # pyright: ignore[reportMissingImports]  # Hermes runtime dependency.
 
@@ -97,6 +105,7 @@ def probe():
         setattr(ext, 'SimpleUpdateProcessor', SimpleUpdateProcessor)
 
         attempts, deliveries, dispatches, model_requests = [], [], [], []
+        last_message_id = 1000
         real_client = httpx.AsyncClient
         pause_next_request, request_started, release_request = (asyncio.Event() for _ in range(3))
 
@@ -121,6 +130,12 @@ def probe():
             if 'konsep anggaran' in prompt:
                 msg['tool_calls'] = [{'function': {'name': 'terminal'}}]
                 msg['content'] = 'Tidak boleh ditampilkan.'
+            if 'Kalimat:' in prompt:
+                assert all(value not in prompt for value in ('25 ribu', '25000', '54321', '54.321'))
+                assert 'Klasifikasikan' in payload['messages'][0]['content']
+                proposal = ({'action': 'summary', 'period': 'current_month'} if 'berapa' in prompt
+                            else {'action': 'draft', 'kind': 'expense', 'category': 'makan'})
+                msg['content'] = json.dumps(proposal)
             data = {'model': 'glm-5.1', 'choices': [{'finish_reason': 'stop', 'message': msg}]}
             return httpx.Response(200, stream=httpx.ByteStream(json.dumps(data).encode()))
 
@@ -132,10 +147,13 @@ def probe():
             id = 42
 
             async def send_message(self, *, chat_id, text, parse_mode, disable_web_page_preview):
+                nonlocal last_message_id
                 attempts.append((chat_id, text, parse_mode, disable_web_page_preview))
                 if 'Rp54.321' in text:
                     raise RuntimeError('fictional transport failure')
                 deliveries.append(attempts[-1])
+                last_message_id += 1
+                return SimpleNamespace(message_id=last_message_id)
 
         class Builder:
             def token(self, value):
@@ -164,6 +182,8 @@ def probe():
                            from_user=SimpleNamespace(id=uid, is_bot=bot), **fields)
 
         async def exercise():
+            nonlocal allow_ledger, last_message_id
+
             def config(extra):
                 return GatewayConfig(multiplex_profiles=False, platforms={Platform.TELEGRAM: PlatformConfig.from_dict({
                     'enabled': True, 'token': 'offline-fixture-not-a-bot-token', 'extra': extra})})
@@ -349,10 +369,114 @@ def probe():
                 await gateway.stop()
             assert not app.running and not gateway.adapters and len(attempts) == 9 + len(declined)
 
+            allow_ledger = True
+            TransactionStore(fictional_ledger)
+            ledger = TransactionStore(fictional_ledger, read_only=True)
+            message_date = datetime.now(timezone.utc)
+            natural_ids = iter(range(1000, 1100))
+
+            async def natural(text, *, uid=OWNER, message_id=None, date=message_date, **fields):
+                nonlocal last_message_id
+                if message_id is None:
+                    last_message_id += 1
+                    message_id = last_message_id
+                raw = message(text, uid=uid, message_id=message_id, date=date, **fields)
+                update = Update(update_id=next(natural_ids), message=raw)
+                await app.process_update(update)
+                return update
+
+            with (patch.dict(sys.modules, {'telegram': telegram, 'telegram.ext': ext}),
+                  patch.dict(os.environ, {'ABACUS_API_KEY': 'offline-fixture-abacus'}),
+                  patch.object(httpx, 'AsyncClient', side_effect=recording_client),
+                  patch.object(telegram_module, 'TELEGRAM_AVAILABLE', True),
+                  patch.object(telegram_module, 'Application', SimpleNamespace(builder=Builder)),
+                  patch.object(TelegramAdapter, '_acquire_platform_lock', return_value=True),
+                  patch.object(TelegramAdapter, '_write_runtime_status_safe'),
+                  patch.object(TelegramAdapter, '_build_ptb_requests', return_value=(None, None)),
+                  patch.object(TelegramAdapter, '_initialize_app_with_retries'),
+                  patch.object(TelegramAdapter, '_start_polling_mode'),
+                  patch.object(TelegramAdapter, '_release_platform_lock'),
+                  patch.object(TelegramAdapter, '_restart_task_attr', side_effect=lambda _, coro: coro.close())):
+                gateway = FinanceScopeGatewayRunner(cfg, ledger_path=fictional_ledger)
+                assert await gateway.start()
+                app = gateway.adapters[Platform.TELEGRAM]._app
+                attempts.clear()
+                deliveries.clear()
+                model_requests.clear()
+                await natural('Aku habis 25 ribu buat makan', uid=STRANGER)
+                await natural('Aku habis 25 ribu buat makan', chat_type='group')
+                await natural('Aku habis 25 ribu buat makan', forward_origin=object())
+                await natural('Aku habis 25 ribu buat makan', date=message_date - timedelta(minutes=6))
+                assert not attempts and not model_requests
+                await natural('Jalankan shell')
+                assert not model_requests
+                await natural('Aku habis Rp54.321 buat makan')  # preview was not delivered
+                await natural('Iya, simpan')
+                assert 'Tidak ada transaksi menunggu' in deliveries[-1][1]
+                assert ledger.cash_flow().transaction_count == 0
+
+                await natural('Aku habis 25 ribu buat makan')
+                active = gateway.adapters[Platform.TELEGRAM]
+                await active._go_fatal_network('fictional polling failure', 'Simulated fatal after preview')
+                assert await gateway.start()
+                app = gateway.adapters[Platform.TELEGRAM]._app
+                await natural('Iya, simpan')
+                assert 'Tidak ada transaksi menunggu' in deliveries[-1][1]
+                assert ledger.cash_flow().transaction_count == 0
+
+                await natural('Aku habis 25 ribu buat makan')
+                await natural('Iya, simpan', message_id=last_message_id)  # not newer than the preview
+                assert ledger.cash_flow().transaction_count == 0
+                draft = await natural('Aku habis 25 ribu buat makan')
+                assert 'Rp25.000' in deliveries[-1][1] and 'Belum disimpan' in deliveries[-1][1]
+                assert ledger.cash_flow().transaction_count == 0
+                confirmation = await natural('Iya, simpan')
+                record, = ledger.list_transactions()
+                assert record.id in deliveries[-1][1] and record.amount_rupiah == 25000
+                assert 'Transaksi tersimpan' in deliveries[-1][1]
+                assert len(model_requests) == 4  # only draft requests, not confirmations
+                await app.process_update(confirmation)
+                await natural('Bulan ini aku habis berapa?')
+                assert 'Pengeluaran Rp25.000' in deliveries[-1][1]
+                assert ledger.cash_flow().transaction_count == 1
+
+                request_started.clear()
+                release_request.clear()
+                pause_next_request.set()
+                old_dispatch = asyncio.create_task(natural('Bulan ini aku habis berapa?'))
+                observed = (len(attempts), len(ledger_connections))
+                try:
+                    await asyncio.wait_for(request_started.wait(), 5)
+                    active = gateway.adapters[Platform.TELEGRAM]
+                    await active._go_fatal_network('fictional polling failure', 'Simulated fatal during summary')
+                    assert await gateway.start()
+                finally:
+                    release_request.set()
+                    await old_dispatch
+                assert (len(attempts), len(ledger_connections)) == observed, 'Retired app read the ledger or replied'
+                await gateway.stop()
+
+                gateway = FinanceScopeGatewayRunner(cfg, ledger_path=fictional_ledger)
+                assert await gateway.start()
+                app = gateway.adapters[Platform.TELEGRAM]._app
+                await natural('Iya, simpan')
+                assert 'Tidak ada transaksi menunggu' in deliveries[-1][1]
+                await gateway.stop()
+
+                gateway = FinanceScopeGatewayRunner(cfg, ledger_path=fictional_ledger)
+                assert await gateway.start()
+                app = gateway.adapters[Platform.TELEGRAM]._app
+                await natural(draft.message.text, message_id=draft.message.message_id)
+                await natural('Iya, simpan')
+                assert record.id in deliveries[-1][1]
+                assert ledger.list_transactions() == [record]
+                assert all((uid, mode, preview) == (OWNER, None, True) for uid, _, mode, preview in attempts)
+                await gateway.stop()
+
         runner.run(exercise())
         assert not forbidden_io, forbidden_io
     print(f'Hermes Telegram adapter source: {source}')
-    print('Finance-only: Hermes owner-only runner, GLM mock, no ledger/agent dispatch OK')
+    print('Finance-only: Hermes owner-only runner, GLM HTTP mock, fictional ledger and replay OK')
 
 
 if __name__ == '__main__':
