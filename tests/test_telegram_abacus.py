@@ -15,11 +15,26 @@ class TelegramAbacusTests(unittest.TestCase):
         self.assertEqual(_completion_text(response(reasoning_content='internal', tool_calls=[])),
                          'Penjelasan fiktif.')
 
-    def test_ignores_all_non_text_or_non_glm_completions(self):
+    def test_accepts_valid_reported_model_ids_that_differ_from_request(self):
+        content = '{"action":"draft","kind":"expense","category":"belanja"}'
+        for model in ('route-llm', 'zai-org/GLM-5.1:stable'):
+            with self.subTest(model=model):
+                self.assertEqual(_completion_text(response(content, model=model)), content)
+
+    def test_rejects_invalid_or_missing_reported_model_ids(self):
+        for model in (None, 123, [], {}, '', ' ', ' glm-5.1', 'glm 5.1', 'glm-5.1\n', '<model>', 'x' * 257):
+            with self.subTest(model=model):
+                self.assertIsNone(_completion_text(response(model=model)))
+        payload = response()
+        del payload['model']
+        self.assertIsNone(_completion_text(payload))
+
+    def test_rejects_unsafe_or_malformed_completions(self):
         for payload in (
-            response(finish='tool_calls'), response(tool_calls=[{'function': {'name': 'terminal'}}]),
-            response(function_call={'name': 'read_file'}), response(role='tool'), response(refusal='Tidak.'),
-            response(model='route-llm'), response(finish='length'), response(content=['not plain text']),
+            response(finish='tool_calls'), response(model='route-llm', tool_calls=[{'function': {'name': 'terminal'}}]),
+            response(function_call={'name': 'read_file'}), response(role='tool', model='route-llm'),
+            response(refusal='Tidak.', model='route-llm'), response(finish='length', model='route-llm'),
+            response(content=['not plain text'], model='route-llm'),
             response(content='x' * 2000), response(content='\x00'), response(content='  '),
             response(content='\ud800'), {'model': 'glm-5.1', 'choices': 'not a list'}, {'choices': []}, None,
         ):

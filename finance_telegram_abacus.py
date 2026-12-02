@@ -23,7 +23,11 @@ def _completion_request(prompt: str, instructions: str = _INSTRUCTIONS) -> dict:
 
 
 def _completion_text(payload: object) -> str | None:
-    if not isinstance(payload, dict) or payload.get('model') != _MODEL:
+    if not isinstance(payload, dict):
+        return None
+    # RouteLLM can report a resolved model ID rather than the requested alias.
+    model = payload.get('model')
+    if type(model) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}', model):
         return None
     choices = payload.get('choices')
     if not isinstance(choices, list) or len(choices) != 1:
