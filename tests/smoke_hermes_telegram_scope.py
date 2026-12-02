@@ -1,6 +1,8 @@
 """Exercise the tagged Hermes gateway with mocked Telegram and Abacus HTTP."""
+import argparse
 import asyncio
 import inspect
+from io import BytesIO
 import json
 import os
 import subprocess
@@ -35,12 +37,14 @@ def probe():
                 raise AssertionError(f'Unexpected I/O: {event}')
 
         sys.addaudithook(offline)
+        from gateway import config as gateway_config
         from gateway.config import GatewayConfig, Platform, PlatformConfig
         from gateway.run import GatewayRunner
         from gateway.run_adapters import GatewayAdapterLifecycleMixin
         from plugins.platforms.telegram import adapter as telegram_module
         from plugins.platforms.telegram.adapter import TelegramAdapter
         from finance_storage import TransactionStore
+        from finance_telegram_launcher import private_runner
         from finance_telegram_scope_adapter import FinanceScopeGatewayRunner, FinanceScopeTelegramAdapter
         import httpx  # pyright: ignore[reportMissingImports]  # Hermes runtime dependency.
 
@@ -136,6 +140,14 @@ def probe():
                 assert 'Klasifikasikan' in payload['messages'][0]['content']
                 if 'excel' in prompt:
                     proposal = {'action': 'export'}
+                elif 'arsipkan semua' in prompt:
+                    proposal = {'action': 'archive', 'period': 'today'}
+                elif 'balikin id_transaksi_slot' in prompt.lower():
+                    proposal = {'action': 'restore', 'transaction': 'ID_TRANSAKSI_SLOT'}
+                elif 'maksud saya' in prompt:
+                    proposal = {'action': 'revise', 'changes': {'amount': 'NOMINAL'}}
+                elif 'cincin' in prompt:
+                    proposal = {'action': 'draft', 'kind': 'expense', 'category': 'belanja', 'description': 'cincin emas'}
                 elif 'berapa' in prompt:
                     proposal = {'action': 'summary', 'period': 'current_month'}
                 else:
@@ -164,7 +176,8 @@ def probe():
                 nonlocal last_message_id
                 documents.append((chat_id, document, filename, protect_content))
                 last_message_id += 1
-                return SimpleNamespace(message_id=last_message_id)
+                return SimpleNamespace(message_id=last_message_id, chat_id=chat_id,
+                                       document=SimpleNamespace(file_id='offline-document-id'))
 
         class Builder:
             def token(self, value):
@@ -382,6 +395,13 @@ def probe():
 
             allow_ledger = True
             TransactionStore(fictional_ledger)
+            fictional_ledger.chmod(0o600)
+            home = fictional_ledger.parent
+            for name, content in (('config.yaml', '{}\n'), ('.env', 'TELEGRAM_BOT_TOKEN=offline-fixture-not-a-bot-token\n'
+                                   'ABACUS_API_KEY=offline-fixture-abacus\n')):
+                with (home / name).open('x', encoding='utf-8') as fixture:
+                    fixture.write(content)
+                (home / name).chmod(0o600)
             ledger = TransactionStore(fictional_ledger, read_only=True)
             message_date = datetime.now(timezone.utc)
             natural_ids = iter(range(1000, 1100))
@@ -397,7 +417,6 @@ def probe():
                 return update
 
             with (patch.dict(sys.modules, {'telegram': telegram, 'telegram.ext': ext}),
-                  patch.dict(os.environ, {'ABACUS_API_KEY': 'offline-fixture-abacus'}),
                   patch.object(httpx, 'AsyncClient', side_effect=recording_client),
                   patch.object(telegram_module, 'TELEGRAM_AVAILABLE', True),
                   patch.object(telegram_module, 'Application', SimpleNamespace(builder=Builder)),
@@ -407,8 +426,9 @@ def probe():
                   patch.object(TelegramAdapter, '_initialize_app_with_retries'),
                   patch.object(TelegramAdapter, '_start_polling_mode'),
                   patch.object(TelegramAdapter, '_release_platform_lock'),
-                  patch.object(TelegramAdapter, '_restart_task_attr', side_effect=lambda _, coro: coro.close())):
-                gateway = FinanceScopeGatewayRunner(cfg, ledger_path=fictional_ledger)
+                  patch.object(TelegramAdapter, '_restart_task_attr', side_effect=lambda _, coro: coro.close()),
+                  patch.object(gateway_config, 'load_gateway_config', return_value=cfg),
+                  private_runner(fictional_ledger) as gateway):
                 assert await gateway.start()
                 app = gateway.adapters[Platform.TELEGRAM]._app
                 attempts.clear()
@@ -451,22 +471,6 @@ def probe():
                 assert 'Pengeluaran Rp25.000' in deliveries[-1][1]
                 assert ledger.cash_flow().transaction_count == 1
 
-                # The workbook itself is independently opened and checked in unittest.
-                conversation = gateway._finance_conversation
-                assert conversation is not None
-                with patch.object(conversation, '_make_report', return_value=(b'fictional-xlsx-fixture', 1)) as export:
-                    await natural('Buat laporan Excel', uid=STRANGER)
-                    await natural('Iya, kirim')
-                    export.assert_not_called()
-                    await natural('Buat laporan Excel')
-                    assert 'seluruh' in deliveries[-1][1]
-                    export.assert_not_called()
-                    report_consent = await natural('Iya, kirim')
-                    await app.process_update(report_consent)
-                    export.assert_called_once_with()
-                    assert documents == [(OWNER, b'fictional-xlsx-fixture', 'laporan-keuangan.xlsx', True)]
-                    assert 'Excel terkirim' in deliveries[-1][1]
-
                 request_started.clear()
                 release_request.clear()
                 pause_next_request.set()
@@ -500,10 +504,50 @@ def probe():
                 assert all((uid, mode, preview) == (OWNER, None, True) for uid, _, mode, preview in attempts)
                 await gateway.stop()
 
+                # Re-enter through the launcher and compare the actual uploaded workbook to SQLite.
+                with private_runner(fictional_ledger) as launched:
+                    assert await launched.start()
+                    app = launched.adapters[Platform.TELEGRAM]._app
+                    try:
+                        await natural('Saya beli cincin emas seharga dua juta lima ratus ribu rupiah')
+                        assert 'Rp2.500.000' in deliveries[-1][1]
+                        await natural('Eh salah, maksud saya dua juta rupiah')
+                        assert 'Rp2.500.000 → Rp2.000.000' in deliveries[-1][1]
+                        await natural('Iya simpan')
+                        ring, = (row for row in ledger.list_transactions() if row.description == 'cincin emas')
+                        assert ring.amount_rupiah == 2000000 and ledger.cash_flow().transaction_count == 2
+                        await natural('Arsipkan semua pengeluaran hari ini')
+                        assert '2 pengeluaran' in deliveries[-1][1]
+                        await natural('Iya arsipkan')
+                        assert ledger.cash_flow().transaction_count == 0
+                        await natural(f'Balikin {ring.id}')
+                        await natural('Iya pulihkan')
+                        assert ledger.list_transactions() == [ring]
+                        await natural('Buat laporan Excel', uid=STRANGER)
+                        await natural('Iya kirim')
+                        assert not documents
+                        await natural('Bisakah anda membuatkan laporan excel?')
+                        assert 'seluruh catatan keuangan aktif' in deliveries[-1][1], deliveries[-1][1]
+                        confirmation = await natural('Iya kirim')
+                        await app.process_update(confirmation)
+                        assert 'Excel terkirim' in deliveries[-1][1], deliveries[-1][1]
+                        (chat, content, filename, protected), = documents
+                        assert (chat, filename, protected) == (OWNER, 'laporan-keuangan.xlsx', True)
+                        from openpyxl import load_workbook
+                        with BytesIO(content) as stream:
+                            workbook = load_workbook(stream, read_only=True)
+                            try:
+                                assert workbook['Dashboard']['B8'].value == 1
+                                assert workbook['Transaksi']['A5'].value == ring.id
+                            finally:
+                                workbook.close()
+                    finally:
+                        await launched.stop()
+
         runner.run(exercise())
         assert not forbidden_io, forbidden_io
     print(f'Hermes Telegram adapter source: {source}')
-    print('Finance-only: Hermes owner-only runner, GLM HTTP mock, fictional ledger and replay OK')
+    print('Finance-only: launcher, owner-only adapter, GLM HTTP mock, archive/restore, verified XLSX and replay OK')
 
 
 if __name__ == '__main__':
@@ -511,18 +555,26 @@ if __name__ == '__main__':
         raise SystemExit('Run this smoke without Python optimization.')
     if sys.argv[1:] == ['--probe'] and os.environ.get('FINANCE_SCOPE_SMOKE') == '1':
         probe()
-    elif len(sys.argv) == 1 or (len(sys.argv) == 3 and sys.argv[1] == '--hermes-source'):
+    else:
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--hermes-source', type=Path)
+        parser.add_argument('--reporting-path', type=Path, help='Optional disposable directory with reporting dependencies')
+        args = parser.parse_args()
         with TemporaryDirectory(prefix='finance-scope-smoke-') as temp:
             env = {k: v for k, v in os.environ.items() if k.upper() in
                    {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT'}}
-            if len(sys.argv) == 3:
-                source = Path(sys.argv[2]).resolve(strict=True)
+            paths = []
+            if args.hermes_source:
+                source = args.hermes_source.resolve(strict=True)
                 if not (source / 'plugins/platforms/telegram/adapter.py').is_file():
                     raise SystemExit('Point --hermes-source at the Hermes source root.')
-                env.update(PYTHONPATH=str(source), FINANCE_SCOPE_HERMES_SOURCE=str(source))
+                paths.append(str(source))
+                env['FINANCE_SCOPE_HERMES_SOURCE'] = str(source)
+            if args.reporting_path:
+                paths.append(str(args.reporting_path.resolve(strict=True)))
+            if paths:
+                env['PYTHONPATH'] = os.pathsep.join(paths)
             env.update(HERMES_HOME=temp, FINANCE_SCOPE_SMOKE='1',
                        **dict.fromkeys(('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMPDIR', 'TMP', 'TEMP'), temp))
             subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()), '--probe'],
                            env=env, cwd=temp, check=True, timeout=60)
-    else:
-        raise SystemExit('Usage: smoke_hermes_telegram_scope.py [--hermes-source HERMES_ROOT]')

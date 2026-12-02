@@ -38,6 +38,24 @@ SAVINGS_HEADER = ("ID target", "Nama", "Tenggat", "Target (Rp)", "Saldo alokasi 
 SavingsCells = tuple[str, str, str | None, int, int | None, float | None, int | None]
 
 
+class WorkbookValidationError(OSError):
+    """The generated workbook could not be reopened or did not match the ledger snapshot."""
+
+
+class ReportLedgerError(ValueError):
+    """The selected ledger or one of its planning schemas cannot be exported."""
+
+
+def reporting_available() -> bool:
+    """Test real imports in the interpreter that will generate the workbook."""
+    try:
+        from openpyxl import Workbook, load_workbook
+        from openpyxl.chart.data_source import StrData as chart_data
+    except Exception:
+        return False
+    return callable(Workbook) and callable(load_workbook) and callable(chart_data)
+
+
 def _excel_text(value: str) -> str:
     return re.sub(r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]", "\ufffd", value)
 
@@ -270,14 +288,17 @@ def export_report(db_path: Path, output: Path, *, ledger: str, calendar_zone: ti
     if output.resolve() == db_path.resolve():
         raise ValueError("Workbook tidak boleh menggantikan ledger.")
     reject_hardlinked_ledger(db_path)
-    with BudgetStore(db_path).reporting_connection(calendar_zone=calendar_zone) as (conn, rows, budget_rows):
-        fund = _fund_cells(read_fund_summary(conn))
-        goals: list[SavingsCells] = [
-            (row['id'], _excel_text(row['name']), row['due_date'], row['target_rupiah'], row['balance_rupiah'],
-             row['balance_rupiah'] / row['target_rupiah'] if row['balance_rupiah'] is not None else None,
-             row['shortfall_rupiah'])
-            for row in read_savings_summaries(conn)
-        ]
+    try:
+        with BudgetStore(db_path).reporting_connection(calendar_zone=calendar_zone) as (conn, rows, budget_rows):
+            fund = _fund_cells(read_fund_summary(conn))
+            goals: list[SavingsCells] = [
+                (row['id'], _excel_text(row['name']), row['due_date'], row['target_rupiah'], row['balance_rupiah'],
+                 row['balance_rupiah'] / row['target_rupiah'] if row['balance_rupiah'] is not None else None,
+                 row['shortfall_rupiah'])
+                for row in read_savings_summaries(conn)
+            ]
+    except ValueError as exc:
+        raise ReportLedgerError('Skema atau data ledger tidak dapat diekspor.') from exc
     budgets = [_budget_cells(row) for row in budget_rows]
     totals, months = summarize(rows, calendar_zone=calendar_zone)
     if (totals[0] > MAX_EXCEL_INTEGER or totals[1] > MAX_EXCEL_INTEGER
@@ -297,17 +318,22 @@ def export_report(db_path: Path, output: Path, *, ledger: str, calendar_zone: ti
         try:
             with temp.open("wb") as stream:
                 wb.save(stream)
-            with closing(load_workbook(temp, read_only=True)) as saved:
-                if tuple(saved.sheetnames) != SHEETS or saved["Transaksi"].max_row != len(rows) + 4:
-                    raise OSError("Struktur workbook gagal diverifikasi.")
-                actual = tuple(row[0] for row in saved["Dashboard"].iter_rows(
-                    min_row=5, max_row=8, min_col=2, max_col=2, values_only=True,
-                ))
-                if actual != totals:
-                    raise OSError("Total workbook gagal diverifikasi.")
-                _verify_budgets(saved["Anggaran"], budgets)
-                _verify_fund(saved["Dana Darurat"], fund)
-                _verify_savings(saved["Target Tabungan"], goals)
+            try:
+                with closing(load_workbook(temp, read_only=True)) as saved:
+                    if tuple(saved.sheetnames) != SHEETS or saved["Transaksi"].max_row != len(rows) + 4:
+                        raise OSError("Struktur workbook gagal diverifikasi.")
+                    actual = tuple(row[0] for row in saved["Dashboard"].iter_rows(
+                        min_row=5, max_row=8, min_col=2, max_col=2, values_only=True,
+                    ))
+                    if actual != totals:
+                        raise OSError("Total workbook gagal diverifikasi.")
+                    _verify_budgets(saved["Anggaran"], budgets)
+                    _verify_fund(saved["Dana Darurat"], fund)
+                    _verify_savings(saved["Target Tabungan"], goals)
+            except PermissionError:
+                raise
+            except Exception as exc:
+                raise WorkbookValidationError('Workbook tidak dapat diverifikasi.') from exc
             os.replace(temp, output)
         finally:
             temp.unlink(missing_ok=True)

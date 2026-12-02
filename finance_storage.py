@@ -62,6 +62,24 @@ LEFT JOIN transaction_corrections AS c ON c.transaction_id = t.id
     AND c.version = (SELECT max(r.version) FROM transaction_corrections AS r WHERE r.transaction_id = t.id)
 """
 _LEGACY = "SELECT transactions.*, 0 AS version FROM transactions"
+_ARCHIVE_BATCHES = """
+CREATE TABLE IF NOT EXISTS archive_batches (
+    operation_key TEXT PRIMARY KEY NOT NULL,
+    request_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+)
+"""
+_ARCHIVE_EVENTS = """
+CREATE TABLE IF NOT EXISTS transaction_archive_events (
+    sequence INTEGER PRIMARY KEY,
+    operation_key TEXT NOT NULL REFERENCES archive_batches(operation_key),
+    transaction_id TEXT NOT NULL REFERENCES transactions(id),
+    version INTEGER NOT NULL CHECK (version >= 0),
+    archived INTEGER NOT NULL CHECK (archived IN (0, 1)),
+    UNIQUE (operation_key, transaction_id)
+)
+"""
+_ARCHIVE_LIMIT = 500
 _FILTER = """
 WHERE (:start IS NULL OR occurred_at >= :start)
   AND (:end IS NULL OR occurred_at <= :end)
@@ -120,6 +138,29 @@ class CashFlow:
     total_expense: int
     net_cash_flow: int
     transaction_count: int
+
+
+@dataclass(frozen=True)
+class ArchiveScope:
+    transaction_id: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    restore: bool = False
+    calendar_zone: timezone = PONTIANAK
+
+
+@dataclass(frozen=True)
+class ArchivePreview:
+    scope: ArchiveScope
+    rows: tuple[tuple[Transaction, int, int], ...]
+
+    @property
+    def total_rupiah(self) -> int:
+        return sum(row.amount_rupiah for row, _, _ in self.rows)
+
+
+class ArchiveLimit(ValueError):
+    """The caller must explicitly preview a smaller expense period."""
 
 
 def _type(value: str) -> str:
@@ -210,8 +251,20 @@ def _has_corrections(conn: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-def _effective_sql(conn: sqlite3.Connection) -> str:
-    return _EFFECTIVE if _has_corrections(conn) else _LEGACY
+def _has_archives(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transaction_archive_events'"
+    ).fetchone() is not None
+
+
+def _effective_sql(conn: sqlite3.Connection, *, archived: bool = False) -> str:
+    base = _EFFECTIVE if _has_corrections(conn) else _LEGACY
+    if not _has_archives(conn):
+        return f"SELECT * FROM ({base}) WHERE 0" if archived else base
+    return f"""SELECT effective.* FROM ({base}) AS effective
+              WHERE coalesce((SELECT event.archived FROM transaction_archive_events AS event
+                              WHERE event.transaction_id = effective.id ORDER BY event.sequence DESC LIMIT 1), 0)
+                    = {int(archived)}"""
 
 
 def _snapshot(original: Transaction, row: sqlite3.Row) -> Transaction:
@@ -480,6 +533,89 @@ class TransactionStore:
             raise TransactionNotFound("Transaction ID tidak ditemukan.")
         return Transaction(**dict(row))
 
+    @staticmethod
+    def _archive_selector(scope: ArchiveScope) -> dict[str, Any]:
+        if type(scope) is not ArchiveScope or type(scope.restore) is not bool or type(scope.calendar_zone) is not timezone:
+            raise ValueError('Invalid archive scope')
+        if scope.transaction_id is not None and scope.start_date is None and scope.end_date is None:
+            return {'id': _transaction_id(scope.transaction_id), 'start': None, 'end': None}
+        if scope.transaction_id is None and not scope.restore and scope.start_date is not None and scope.end_date is not None:
+            return {'id': None, **_bounds(scope.start_date, scope.end_date, scope.calendar_zone)}
+        raise ValueError('An archive requires one transaction ID or an inclusive expense period')
+
+    @staticmethod
+    def _archive_rows(conn: sqlite3.Connection, selector: dict, restore: bool) -> tuple[tuple[Transaction, int, int], ...]:
+        base = _effective_sql(conn, archived=restore)
+        sequence = ("coalesce((SELECT max(e.sequence) FROM transaction_archive_events e WHERE e.transaction_id = t.id), 0)"
+                    if _has_archives(conn) else '0')
+        rows = conn.execute(f"SELECT t.*, {sequence} AS generation FROM ({base}) AS t " + _FILTER
+                            + "AND ((:id IS NULL AND transaction_type = 'expense') OR id = :id) "
+                              "ORDER BY id LIMIT :limit", {**selector, 'limit': _ARCHIVE_LIMIT + 1}).fetchall()
+        if len(rows) > _ARCHIVE_LIMIT:
+            raise ArchiveLimit('Too many transactions in archive preview')
+        result = []
+        for row in rows:
+            fields = dict(row)
+            version, generation = fields.pop('version'), fields.pop('generation')
+            result.append((Transaction(**fields), version, generation))
+        return tuple(result)
+
+    def preview_archive(self, scope: ArchiveScope) -> ArchivePreview:
+        """Freeze matching effective rows without migrating or writing the ledger."""
+        selector = self._archive_selector(scope)
+        with self._connection(snapshot=True, existing=True) as conn:
+            return ArchivePreview(scope, self._archive_rows(conn, selector, scope.restore))
+
+    @staticmethod
+    def _archive_request(preview: ArchivePreview, selector: dict) -> str:
+        return json.dumps([selector, preview.scope.restore,
+                           [(row.id, version, generation) for row, version, generation in preview.rows]], sort_keys=True)
+
+    def commit_archive(self, preview: ArchivePreview, *, idempotency_key: str) -> None:
+        """Compare the entire selection under the write lock and append events atomically."""
+        if type(preview) is not ArchivePreview or not 1 <= len(preview.rows) <= _ARCHIVE_LIMIT:
+            raise ValueError('A non-empty archive preview is required')
+        selector = self._archive_selector(preview.scope)
+        key = _text(idempotency_key, 'Idempotency key', 128, strip=False)
+        request = self._archive_request(preview, selector)
+        with self._connection(existing=True) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(_ARCHIVE_BATCHES)
+            conn.execute(_ARCHIVE_EVENTS)
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_transaction_archive_latest '
+                         'ON transaction_archive_events(transaction_id, sequence DESC)')
+            prior = conn.execute('SELECT request_json FROM archive_batches WHERE operation_key = ?', (key,)).fetchone()
+            if prior is not None:
+                if prior['request_json'] != request:
+                    raise IdempotencyConflict('Archive request differs from prior operation')
+                return
+            try:
+                current = self._archive_rows(conn, selector, preview.scope.restore)
+            except ArchiveLimit as exc:
+                raise StaleVersion('Archive scope changed after the preview') from exc
+            if current != preview.rows:
+                raise StaleVersion('Archive scope changed after the preview')
+            conn.execute('INSERT INTO archive_batches VALUES (?, ?, ?)',
+                         (key, request, _local_iso(datetime.now(PONTIANAK))))
+            conn.executemany('INSERT INTO transaction_archive_events(operation_key, transaction_id, version, archived) '
+                             'VALUES (?, ?, ?, ?)', ((key, row.id, version, int(not preview.scope.restore))
+                                                     for row, version, _ in current))
+
+    def verify_archive(self, preview: ArchivePreview, *, idempotency_key: str) -> bool:
+        """Read back the exact batch request and all its committed event rows."""
+        selector = self._archive_selector(preview.scope)
+        key = _text(idempotency_key, 'Idempotency key', 128, strip=False)
+        with self._connection(snapshot=True, existing=True) as conn:
+            if not _has_archives(conn):
+                return False
+            row = conn.execute('SELECT request_json FROM archive_batches WHERE operation_key = ?', (key,)).fetchone()
+            if row is None or row['request_json'] != self._archive_request(preview, selector):
+                return False
+            events = conn.execute('SELECT transaction_id, version, archived FROM transaction_archive_events '
+                                  'WHERE operation_key = ? ORDER BY transaction_id', (key,))
+            return [tuple(event) for event in events] == [
+                (item.id, version, int(not preview.scope.restore)) for item, version, _ in preview.rows]
+
     def correct_transaction(self, transaction_id: str, *, expected_version: int,
                             changes: dict, reason: str, idempotency_key: str) -> Correction:
         """Append one complete effective snapshot without modifying the original."""
@@ -506,6 +642,11 @@ class TransactionStore:
                 ).fetchone()
                 before = original if predecessor is None else _snapshot(original, predecessor)
                 return _correction(original, before, prior)
+            archive_state = (conn.execute('SELECT archived FROM transaction_archive_events WHERE transaction_id = ? '
+                                          'ORDER BY sequence DESC LIMIT 1', (transaction_id,)).fetchone()
+                             if _has_archives(conn) else None)
+            if archive_state and archive_state['archived']:
+                raise StaleVersion('Pulihkan transaksi yang diarsipkan sebelum mengoreksi.')
             latest = conn.execute(
                 "SELECT * FROM transaction_corrections WHERE transaction_id = ? ORDER BY version DESC LIMIT 1",
                 (transaction_id,),
@@ -531,23 +672,26 @@ class TransactionStore:
 
     def list_transactions(
         self, *, start_date: str | None = None, end_date: str | None = None,
-        transaction_type: str | None = None, calendar_zone: timezone = PONTIANAK,
+        transaction_type: str | None = None, calendar_zone: timezone = PONTIANAK, archived: bool = False,
     ) -> list[Transaction]:
         """Return in time/ID order; both local calendar dates are inclusive."""
         return [row for row, _ in self.list_versioned_transactions(
-            start_date=start_date, end_date=end_date, transaction_type=transaction_type, calendar_zone=calendar_zone,
+            start_date=start_date, end_date=end_date, transaction_type=transaction_type,
+            calendar_zone=calendar_zone, archived=archived,
         )]
 
     def list_versioned_transactions(
         self, *, start_date: str | None = None, end_date: str | None = None,
-        transaction_type: str | None = None, calendar_zone: timezone = PONTIANAK,
+        transaction_type: str | None = None, calendar_zone: timezone = PONTIANAK, archived: bool = False,
     ) -> list[tuple[Transaction, int]]:
         """Read the latest row and its version together in one snapshot."""
+        if type(archived) is not bool:
+            raise ValueError('Archived filter must be boolean')
         params = _bounds(start_date, end_date, calendar_zone)
         params["kind"] = _type(transaction_type) if transaction_type is not None else None
         with self._connection(snapshot=True) as conn:
             rows = conn.execute(
-                "SELECT * FROM (" + _effective_sql(conn) + ")" + _FILTER
+                "SELECT * FROM (" + _effective_sql(conn, archived=archived) + ")" + _FILTER
                 + "AND (:kind IS NULL OR transaction_type = :kind) ORDER BY occurred_at, id",
                 params,
             )

@@ -61,6 +61,15 @@ class LauncherTests(unittest.TestCase):
             fixture.runner.start.assert_not_awaited()
             fixture.scope.reset_secret_scope.assert_called_once()
 
+    def test_preflight_with_ledger_detects_missing_reporting_dependency(self):
+        with (self.runtime() as f, patch.dict(sys.modules, {'openpyxl': None}),
+              patch('sys.stderr', new_callable=io.StringIO) as err):
+            path = self.fictional_ledger(f.home.parent / 'ledger')
+            self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
+            self.assertIn('openpyxl', err.getvalue())
+            self.assertNotIn(str(path), err.getvalue())
+            f.runner.start.assert_not_awaited()
+
     def test_explicit_ledger_passed_to_runner_without_modifying_it(self):
         for preflight in (False, True):
             with (self.subTest(preflight=preflight), self.runtime() as f,

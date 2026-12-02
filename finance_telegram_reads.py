@@ -6,7 +6,7 @@ from datetime import date, datetime
 
 from finance_telegram_language import MAKASSAR, Period, relative_period
 
-PERIOD_ACTIONS = ('summary', 'history', 'advice', 'largest', 'reduce', 'capacity', 'cut', 'followup')
+PERIOD_ACTIONS = ('summary', 'history', 'archive_history', 'advice', 'largest', 'reduce', 'capacity', 'cut', 'followup')
 
 
 def rupiah(amount):
@@ -79,7 +79,8 @@ def _period(spec, current, text, today, previous):
 def period_query(reader, proposal, current, text, today, previous, categories):
     action = proposal['action']
     expected = {'action', 'period'} | ({'category', 'fraction'} if action == 'cut' else set())
-    if proposal.keys() != expected or current.amounts or (current.fraction is not None and action != 'cut'):
+    if (proposal.keys() != expected or current.amounts or current.transaction_id or current.item is not None
+            or (current.fraction is not None and action != 'cut')):
         raise ValueError('Invalid query')
     category, fraction = None, None
     if action == 'cut':
@@ -98,14 +99,16 @@ def period_query(reader, proposal, current, text, today, previous, categories):
     if period.end > today:
         return f'{label} mencakup tanggal yang belum lewat. Catatan transaksi tidak bisa memprediksi masa depan.', None
     try:
-        if action == 'history':
-            rows = reader.list_transactions(**bounds)
+        if action in ('history', 'archive_history'):
+            archived = action == 'archive_history'
+            rows = reader.list_transactions(**bounds, archived=archived)
             lines = [f'{datetime.fromisoformat(row.occurred_at).astimezone(MAKASSAR).date()} · '
                      f'{"Masuk" if row.transaction_type == "income" else "Keluar"} {rupiah(row.amount_rupiah)}'
-                     f' · {row.category}' + (f' · {row.description[:80]}' if row.description else '')
+                     f' · {row.category}' + (f' · {row.description[:80]}' if row.description else '') + f' · ID {row.id}'
                      for row in reversed(rows[-8:])]
-            response = f'{label}: tidak ada transaksi tercatat.' if not lines else (
-                f'{label}: {len(lines)} terbaru dari {len(rows)} transaksi.\n' + '\n'.join(lines))
+            source = 'di arsip' if archived else 'aktif'
+            response = f'{label}: tidak ada transaksi {source}.' if not lines else (
+                f'{label}: {len(lines)} terbaru dari {len(rows)} transaksi {source}.\n' + '\n'.join(lines))
         elif action in ('largest', 'reduce', 'cut'):
             response = _spending(action, label, reader.spending_by_category(**bounds), category, fraction)
         else:

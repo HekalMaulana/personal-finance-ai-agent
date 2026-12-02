@@ -121,6 +121,14 @@ def main(argv=None):
     try:
         with private_runner(args.ledger_path) as runner:
             if args.preflight:
+                if args.ledger_path is not None:
+                    from finance_reporting import reporting_available
+
+                    if not reporting_available():
+                        print('Finance-only preflight: Excel unavailable; install requirements-reporting.txt '
+                              'in the Python environment that runs this launcher.', file=sys.stderr)
+                        print('finance_excel:dependency (openpyxl import failed)', file=sys.stderr)
+                        return 1
                 print('Finance-only preflight OK; no connection started.')
             else:
                 asyncio.run(serve(runner))

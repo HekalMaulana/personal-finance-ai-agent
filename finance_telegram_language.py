@@ -25,8 +25,9 @@ _SENSITIVE = re.compile(
     r'@|\b(?:https?://|www\.|sk-|gh[pousr]_|github_pat_|bearer\s+)|\btoken\b(?!\s+listrik\b)|'
     r'\b(?:kredensial|password|passphrase|kata\s+sandi|api[ _-]?key|otp|pin|nik|ktp|'
     r'email|alamat\s+rumah|nama\s+lengkap|telegram\s+id|(?:nomor|no\.?)\s+(?:rekening|hp|telepon|kartu))\b'
-    r'|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b'
 )
+_TRANSACTION_REF = re.compile(r'(?<![\w-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])')
+_ITEM_REF = re.compile(r'\b(?:nomor\s+|no\.?\s+|ke-)([1-9][0-9]?)\b(?![.,][0-9])')
 _TOOL_COMMAND = re.compile(r'\b(?:jalankan|eksekusi|run)\s+(?:shell|sql|terminal|command)\b')
 _RELATIVE = {'hari ini': 'today', 'kemarin': 'yesterday', 'kemaren': 'yesterday', 'besok': 'tomorrow',
              'minggu ini': 'current_week', 'minggu lalu': 'previous_week', 'pekan ini': 'current_week',
@@ -41,7 +42,7 @@ _OTHER_DATE = re.compile(r'\b(?:lusa|(?:hari|minggu|pekan|bulan|tahun)\s+(?:lalu
                          r'\b(?:tgl|tanggal|jam|pukul)\s*[0-9]|[0-9]+:[0-9]+')
 _FRACTION = re.compile(r'(?<!\w)(?:setengah\b(?!\s+(?:' + '|'.join(_SCALES) + r')\b)|'
                        r'[0-9]{1,3}\s*(?:%|persen\b))')
-_RESERVED = re.compile(r'\b(?:dulu_)?(?:nominal|tanggal_slot|porsi)(?:_[a-z])?\b')
+_RESERVED = re.compile(r'\b(?:dulu_(?:nominal|porsi)|nominal_[a-z]|tanggal_slot|id_transaksi_slot|item_slot)(?:_[a-z])?\b')
 
 
 def _small(tokens):
@@ -118,13 +119,15 @@ class Evidence:
     relative: frozenset
     other_date: bool
     fraction: int | None
+    item: int | None
+    transaction_id: str | None
 
 
 class InvalidCalendar(ValueError):
     """An absolute date was present but could not be normalized."""
 
 
-def evidence(text, *, prefix=''):
+def evidence(text, *, prefix='', selecting=False):
     """Mask monetary and absolute date spans; never pass unparsed numeric identifiers."""
     if not text or text.startswith('/') or _SENSITIVE.search(text) or _TOOL_COMMAND.search(text) or _RESERVED.search(text):
         raise ValueError('Unsafe input')
@@ -140,7 +143,16 @@ def evidence(text, *, prefix=''):
             raise InvalidCalendar('Invalid date') from exc
         return label
 
-    masked = _DATE.sub(redact_date, text)
+    ids = _TRANSACTION_REF.findall(text)
+    refs = _ITEM_REF.findall(text)
+    if selecting and not refs and (text in _UNITS or re.fullmatch(r'[1-9][0-9]?', text)):
+        selected = _UNITS[text] if text in _UNITS else int(text)
+        return Evidence('nomor ITEM_SLOT', {}, {}, frozenset(), False, None, selected, None)
+    if len(ids) > 1 or len(refs) > 1:
+        raise ValueError('Ambiguous transaction reference')
+    masked = _TRANSACTION_REF.sub('ID_TRANSAKSI_SLOT', text)
+    masked = _DATE.sub(redact_date, masked)
+    masked = _ITEM_REF.sub('nomor ITEM_SLOT', masked)
     matches = list(_NUMBER.finditer(masked))
     fractions = [match for match in _FRACTION.finditer(masked)
                  if not any(span.start() < match.start() < span.end() and 'setengah' in match[0] for span in matches)]
@@ -167,7 +179,8 @@ def evidence(text, *, prefix=''):
         raise ValueError('Unparsed numeric input')
     mentions = frozenset(_RELATIVE[m[0]] for m in _RELATIVE_DATE.finditer(text))
     other_date = bool(_OTHER_DATE.search(_RELATIVE_DATE.sub('', _DATE.sub('', text))))
-    return Evidence(masked, dict(reversed(list(amounts.items()))), dates, mentions, other_date, fraction)
+    return Evidence(masked, dict(reversed(list(amounts.items()))), dates, mentions, other_date, fraction,
+                    int(refs[0]) if refs else None, ids[0] if ids else None)
 
 
 @dataclass(frozen=True)

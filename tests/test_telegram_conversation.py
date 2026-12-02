@@ -41,6 +41,141 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         assert response is not None, 'Expected an owner DM reply'
         return response
 
+    async def test_reliability_ring_revision_uses_existing_draft(self):
+        self.model('draft', kind='expense', category='belanja', description='cincin emas')
+        self.assertIn('Rp2.500.000', await self.say('Saya beli cincin emas seharga dua juta lima ratus ribu rupiah'))
+        self.model('revise_amount', amount='NOMINAL')  # No item needed for one pending row.
+        preview = await self.say('Eh salah, maksud saya dua juta rupiah')
+        self.assertIn('Rp2.500.000 → Rp2.000.000', preview)
+        self.assertIn('cincin emas', preview)
+        self.assertEqual(self.ledger.list_transactions(), [])
+        self.assertIn('Transaksi tersimpan', await self.say('Iya simpan'))
+        row, = self.ledger.list_transactions()
+        self.assertEqual((row.amount_rupiah, row.description), (2000000, 'cincin emas'))
+
+    async def test_reliability_revision_without_draft(self):
+        self.model('revise', changes={'amount': 'NOMINAL'})
+        self.assertIn('nggak ada draf', (await self.say('Ubah yang tadi jadi 15rb')).lower())
+        self.expense()
+        await self.say('Tadi bayar makan 20rb')
+        self.steady += 301
+        self.model('revise', changes={'amount': 'NOMINAL'})
+        self.assertIn('nggak ada draf', (await self.say('Hmm, ganti jadi 15rb')).lower())
+        self.assertEqual(self.ledger.list_transactions(), [])
+
+    async def test_reliability_failed_revision_preview_cannot_save(self):
+        response = ['{"action":"draft","kind":"expense","category":"makan"}',
+                    '{"action":"revise","changes":{"amount":"NOMINAL"}}']
+        complete = AsyncMock(side_effect=response)
+        deliver = AsyncMock(side_effect=[11, None, 15])
+        scope = object()
+        for mid, text in ((10, 'Tadi makan 25rb'), (12, 'Nominalnya ganti jadi 20rb'), (14, 'Iya simpan')):
+            await self.chat._conversation.reply(TelegramSource('123', '123', 'dm', text),
+                message_id=mid, message_date=self.now, bot_id=42, scope=scope, deliver=deliver, complete=complete)
+        self.assertIn('Rp25.000 → Rp20.000', deliver.call_args_list[1].args[0])
+        self.assertIn('Tidak ada transaksi', deliver.call_args.args[0])
+        self.assertEqual(self.ledger.list_transactions(), [])
+
+    async def test_reliability_batch_correction_waits_for_target(self):
+        self.model('draft', items=[{'kind': 'expense', 'category': 'makan', 'amount': 'NOMINAL_A'},
+                                  {'kind': 'expense', 'category': 'transportasi', 'amount': 'NOMINAL_B'}])
+        await self.say('Tadi beli nasi 25rb dan naik ojek 40rb')
+        self.model('revise', changes={'amount': 'NOMINAL'})
+        self.assertIn('yang mana', await self.say('Eh salah, jadikan 30rb'))
+        self.model('revise_select', item=2)
+        self.assertIn('Rp40.000 → Rp30.000', await self.say('Nomor 2 aja'))
+        self.model('revise', item=2, changes={'category': 'belanja', 'description': 'helm', 'date': 'yesterday'})
+        self.assertIn('Belanja · helm · 2026-12-01', await self.say('Nomor 2 kategori belanja, helm, kemaren'))
+        self.assertIn('2 transaksi tersimpan', await self.say('Inggih simpan haja'))
+        rows = {row.category: row for row in self.ledger.list_transactions()}
+        self.assertEqual(rows['Makan'].amount_rupiah, 25000)
+        self.assertEqual((rows['Belanja'].amount_rupiah, rows['Belanja'].description), (30000, 'helm'))
+
+    def archive_fixture(self):
+        writer = TransactionStore(self.chat.ledger_path)
+        rows = [writer.add_transaction(transaction_type=kind, amount_rupiah=amount, category='Makan',
+                    occurred_at=when, idempotency_key=f'archive-fixture-{amount}')
+                for kind, amount, when in (
+                    ('expense', 25000, '2026-12-01T16:00:00Z'), ('expense', 60000, '2026-12-02T02:00:00Z'),
+                    ('expense', 5000, '2026-12-01T15:59:59Z'), ('income', 150000, '2026-12-02T02:00:00Z'))]
+        return writer, rows
+
+    async def test_archive_wita_bulk_summary_history_replay_and_restore(self):
+        from finance_budgets import BudgetStore
+        from finance_reporting import export_report
+
+        _, rows = self.archive_fixture()
+        budget = BudgetStore(self.chat.ledger_path)
+        budget.create_budget(period='2026-12', category='Makan', amount_rupiah=100000, idempotency_key='archive-budget')
+        self.model('summary', period='today')
+        self.assertIn('Rp85.000', await self.say('Pengeluaran hari ini berapa?'))
+        self.model('archive', period='same')
+        preview = await self.say('Hapus semuanya')
+        self.assertIn('2 pengeluaran', preview)
+        self.assertIn('Rp85.000', preview)
+        self.assertIn('2026-12-02', preview)
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 4)
+        self.assertIn('2 transaksi diarsipkan', await self.say('Iya, arsipkan'))
+        self.assertIsNone(await self.send('Iya, arsipkan', message_id=self.message_id))
+        self.assertEqual({row.id for row in self.ledger.list_transactions()}, {rows[2].id, rows[3].id})
+        self.model('summary', period='today')
+        self.assertIn('Pengeluaran Rp0', await self.say('Hari ini habis berapa sekarang?'))
+        self.model('history', period='today')
+        self.assertNotIn('Keluar', await self.say('Cek riwayat hari ini'))
+        self.model('archive_history', period='today')
+        self.assertIn(rows[0].id, await self.say('Lihat arsip hari ini'))
+        self.model('largest', period='today')
+        self.assertIn('Tidak ada pengeluaran', await self.say('Paling banyak keluar buat apa hari ini?'))
+        self.assertEqual(budget.budget_summary(period='2026-12')[0].spent_rupiah, 5000)
+        self.assertEqual(export_report(self.chat.ledger_path, self.chat.ledger_path.with_suffix('.xlsx'), ledger='Fiktif'), 2)
+        self.model('restore', transaction='ID_TRANSAKSI_SLOT')
+        self.assertIn('Rp25.000', await self.say(f'Balikin transaksi {rows[0].id}'))
+        self.assertNotIn(rows[0].id, str(self.post.call_args.args))
+        self.assertIn('dipulihkan', await self.say('Iya, pulihkan'))
+        self.assertEqual(self.ledger.get_versioned_transaction(rows[0].id), (rows[0], 0))
+
+    async def test_archive_cancel_and_stale_preview_do_not_write(self):
+        writer, rows = self.archive_fixture()
+        self.model('archive', transaction='ID_TRANSAKSI_SLOT')
+        self.assertIn(rows[0].id, await self.say(f'Hapus transaksi {rows[0].id}'))
+        self.assertIn('dibatalkan', await self.say('Batal'))
+        self.assertIn('Tidak ada', await self.say('Iya, arsipkan'))
+        self.model('archive', period='today')
+        self.assertIn('2 pengeluaran', await self.say('Singkirkan semua biaya hari ini'))
+        writer.correct_transaction(rows[1].id, expected_version=0, changes={'amount_rupiah': 65000},
+                                   reason='Koreksi fiktif', idempotency_key='archive-stale')
+        self.assertIn('berubah', await self.say('Iya, arsipkan'))
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 4)
+        self.assertIn('Tidak ada', await self.say('Iya, arsipkan'))
+
+    async def test_archive_requires_a_safe_scope_and_matching_confirmation(self):
+        self.archive_fixture()
+        self.model('archive')
+        self.assertIn('periode', await self.say('Hapus database saya'))
+        self.model('archive', period='today')
+        self.assertIn('pengeluaran', await self.say('Arsipkan pengeluaran hari ini'))
+        await self.say('Iya simpan')
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 4)
+        self.model('archive', period='TANGGAL_SLOT_A')
+        self.assertIn('Nggak ada transaksi aktif', await self.say('Arsipkan pengeluaran 30 November 2026'))
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 4)
+
+    async def test_stored_correction_is_a_distinct_versioned_operation(self):
+        _, (row, *_) = self.archive_fixture()
+        self.model('transaction_detail', transaction='ID_TRANSAKSI_SLOT')
+        self.assertIn('2026-12-02 (WITA)', await self.say(f'Tunjukin transaksi {row.id}'))
+        self.model('correct_saved', changes={'amount': 'NOMINAL'})
+        self.assertIn('salin satu ID', await self.say('Nominal transaksi yang udah disimpan harusnya 30rb'))
+        self.model('correct_saved', transaction='ID_TRANSAKSI_SLOT')
+        preview = await self.say(row.id)
+        self.assertIn('Rp25.000', preview)
+        self.assertIn('Rp30.000', preview)
+        self.assertIn(row.id, preview)
+        self.assertEqual(self.ledger.get_versioned_transaction(row.id), (row, 0))
+        self.assertIn('Koreksi tersimpan', await self.say('Iya, koreksi'))
+        self.assertEqual(self.ledger.transaction_history(row.id)[1][-1].after.amount_rupiah, 30000)
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 4)
+
     async def test_preview_then_explicit_confirmation_saves_once(self):
         self.expense()
         reply = await self.say('Aku habis 25 ribu buat makan')
@@ -260,7 +395,7 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say('Tadi beli makan 25rb')
         self.post.side_effect = TimeoutError
         self.assertIn('Tidak ada transaksi yang disimpan', await self.say('Nominalnya 20rb'))
-        self.assertIn('Tidak ada transaksi menunggu', await self.say('Iya, simpan'))
+        self.assertIn('Tidak ada pratinjau yang siap disimpan', await self.say('Iya, simpan'))
         self.assertEqual(self.ledger.list_transactions(), [])
 
     async def test_sensitive_content_commands_or_invalid_amounts_never_reach_provider(self):
@@ -444,6 +579,47 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Excel terkirim', deliver.call_args.args[0])
         await send('Iya, kirim', 21)
         self.assertEqual(len(files), 1)
+
+    async def test_excel_failure_stages_are_distinct_and_do_not_redeliver(self):
+        from openpyxl import Workbook
+        from tempfile import TemporaryDirectory
+        import sys
+
+        async def complete(*args, **kwargs):
+            return '{"action":"export"}'
+
+        deliver = AsyncMock(side_effect=lambda text: self.message_id + 1)
+        document = AsyncMock(side_effect=TimeoutError('private delivery error details'))
+        scope = object()
+
+        async def send(text):
+            self.message_id += 2
+            await self.chat._conversation.reply(TelegramSource('123', '123', 'dm', text),
+                message_id=self.message_id, message_date=self.now, bot_id=42, scope=scope, deliver=deliver,
+                deliver_document=document, complete=complete)
+            return deliver.call_args.args[0]
+
+        with patch('sys.stderr') as log:
+            with patch.dict(sys.modules, {'openpyxl': None}):
+                self.assertIn('openpyxl', await send('Bikinin Excel dong'))
+                self.assertIn('Tidak ada laporan', await send('Iya kirim'))
+            await send('Bikinin Excel dong')
+            with patch.object(Workbook, 'save', lambda self, stream: stream.write(b'not a workbook')):
+                self.assertIn('gagal diperiksa', await send('Iya kirim'))
+            document.assert_not_awaited()
+            await send('Bikinin Excel dong')
+            with patch.object(TemporaryDirectory, '__enter__', side_effect=PermissionError('private path')):
+                self.assertIn('ruang sementara', await send('Iya kirim'))
+            document.assert_not_awaited()
+            await send('Bikinin Excel dong')
+            self.assertIn('Cek', await send('Iya kirim'))
+            self.assertIn('Tidak ada laporan', await send('Iya kirim'))
+            document.assert_awaited_once()
+            emitted = str(log.write.call_args_list)
+            for category in ('dependency', 'verification', 'temp_io', 'transport_timeout'):
+                self.assertIn(category, emitted)
+            self.assertNotIn('private delivery error details', emitted)
+            self.assertNotIn('private path', emitted)
 
     async def test_batch_write_rolls_back_if_second_item_fails(self):
         self.model('draft', items=[

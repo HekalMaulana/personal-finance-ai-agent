@@ -137,6 +137,9 @@ class FinanceScopeTelegramAdapter(TelegramAdapter):
             async with asyncio.timeout(25):
                 sent = await bot.send_document(chat_id=chat_id, document=content, filename='laporan-keuangan.xlsx',
                                                protect_content=True)
+            file_id = getattr(getattr(sent, 'document', None), 'file_id', None)
+            if getattr(sent, 'chat_id', None) != chat_id or type(file_id) is not str or not file_id:
+                return None
             return getattr(sent, 'message_id', None)
 
         try:
