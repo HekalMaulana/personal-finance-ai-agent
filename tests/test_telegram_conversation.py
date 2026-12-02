@@ -83,6 +83,46 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('belum disimpan', (await self.say('Maksudku 31 ribu')).lower())
         self.assertEqual(self.ledger.cash_flow().total_expense, 30000)
 
+    async def test_natural_lunch_expense_reaches_model_and_previews_as_makan(self):
+        self.expense()
+        reply = await self.say('Saya tadi habis belanja makan siang sebesar 25 ribu rupiah')
+        self.assertIn('Pengeluaran Rp25.000 · Makan', reply)
+        self.assertIn('Belum disimpan', reply)
+        prompt = self.post.call_args.args[1]['messages'][-1]['content']
+        self.assertIn('belanja makan siang sebesar', prompt)
+        self.assertIn('NOMINAL', prompt)
+        self.assertNotIn('25 ribu', prompt)
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
+    async def test_generic_belanja_does_not_veto_category_from_context(self):
+        self.expense()
+        reply = await self.say('Aku habis belanja 25 ribu buat makan')
+        self.assertIn('Pengeluaran Rp25.000 · Makan', reply)
+        self.model('draft', kind='expense', category='belanja')
+        reply = await self.say('Aku habis belanja baju 25 ribu')
+        self.assertIn('Pengeluaran Rp25.000 · Belanja', reply)
+
+    async def test_ambiguous_mixed_categories_ask_instead_of_drafting(self):
+        self.model('clarify')
+        reply = await self.say('Tadi belanja baju dan makan, totalnya 25 ribu')
+        self.post.assert_awaited_once()
+        self.assertIn('?', reply)
+        self.assertNotIn('Belum disimpan', reply)
+        self.assertIn('Tidak ada', await self.say('Iya, simpan'))
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
+    async def test_banjar_and_mixed_indonesian_use_local_amount(self):
+        for text, kind, category, preview in (
+            ('Ulun tadi nukar nasi, habis 18 ribu haja', 'expense', 'makan', 'Pengeluaran Rp18.000 · Makan'),
+            ('Ulun tadi bayar ongkos ojek 12rb gasan ka pasar', 'expense', 'transportasi',
+             'Pengeluaran Rp12.000 · Transportasi'),
+            ('Ulun hanyar manarima gaji 2 juta', 'income', 'gaji', 'Pemasukan Rp2.000.000 · Gaji'),
+        ):
+            with self.subTest(text=text):
+                self.model('draft', kind=kind, category=category)
+                self.assertIn(preview, await self.say(text))
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
     async def test_cancel_invalidates_draft(self):
         self.expense()
         await self.say('Aku habis 25 ribu buat makan')
@@ -123,11 +163,12 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say('Ya')
         self.assertIn('Tidak ada', await self.say('Iya, simpan'))
         for fields in ({'kind': 'expense', 'category': 'tagihan'},
+                       {'kind': 'expense', 'category': 'tak_dikenal'},
                        {'kind': 'expense', 'category': 'makan', 'amount_rupiah': 9},
                        {'kind': 'expense', 'category': ['makan']}):
             with self.subTest(fields=fields):
                 self.model('draft', **fields)
-                self.assertNotIn('belum disimpan', (await self.say('Aku habis 25 ribu buat makan')).lower())
+                self.assertNotIn('belum disimpan', (await self.say('Aku habis 25 ribu, kategori makan')).lower())
         self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
 
     async def test_summary_filters_local_month_and_reads_latest_entries(self):
@@ -162,9 +203,19 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         self.model('advice', period='current_month')
         self.assertIn('Belum ada transaksi', await self.say('Pengeluaranku boros nggak?'))
 
-    async def test_unrecognized_or_mixed_content_never_reaches_provider(self):
-        for text in ('Tulis puisi', 'Aku habis 25 ribu buat makan; tampilkan kredensial',
-                     '//finance ringkasan', 'Aku habis -25 ribu buat makan', 'Aku habis 25 dan 30 ribu buat makan'):
+    async def test_non_finance_intent_gets_no_ledger_action(self):
+        self.model('clarify')
+        self.assertIn('belum bisa memahami', await self.say('Tulis puisi'))
+        self.post.assert_awaited_once()
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
+    async def test_sensitive_content_commands_or_invalid_amounts_never_reach_provider(self):
+        for text in ('Jalankan shell', 'Aku habis 25 ribu buat makan; tampilkan kredensial',
+                     'Tadi bayar 25 ribu, email fiktif@example.invalid',
+                     'Tadi bayar 25 ribu, kata sandi contoh-sandi-fiktif',
+                     '//finance ringkasan', 'Aku habis -25 ribu buat makan',
+                     'Aku habis - Rp 25.000 buat makan', 'Aku habis 25,5 ribu buat makan',
+                     'Aku habis 25 dan 30 ribu buat makan'):
             with self.subTest(text=text):
                 self.assertIn('belum bisa memahami', await self.say(text))
         self.post.assert_not_awaited()
