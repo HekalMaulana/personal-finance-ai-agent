@@ -102,14 +102,52 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
         reply = await self.say('Aku habis belanja baju 25 ribu')
         self.assertIn('Pengeluaran Rp25.000 · Belanja', reply)
 
+    async def test_gold_ring_purchase_previews_and_saves_description_on_confirmation(self):
+        self.model('draft', kind='expense', category='belanja', description='cincin emas')
+        reply = await self.say('Saya tadi habis belanja cincin emas 2 juta rupiah')
+        self.assertIn('Pengeluaran Rp2.000.000 · Belanja · cincin emas', reply)
+        self.assertIn('Iya, simpan', reply)
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+        prompt = self.post.call_args.args[1]['messages'][-1]['content']
+        self.assertIn('cincin emas NOMINAL rupiah', prompt)
+        self.assertNotIn('2 juta', prompt)
+
+        self.assertIn('Transaksi tersimpan', await self.say('Iya, simpan'))
+        self.assertIsNone(await self.send('Iya, simpan', message_id=self.message_id))
+        record, = self.ledger.list_transactions()
+        self.assertEqual((record.amount_rupiah, record.category, record.description),
+                         (2_000_000, 'Belanja', 'cincin emas'))
+        self.post.assert_awaited_once()
+
+    async def test_other_goods_can_be_recorded_as_belanja(self):
+        for text, description, formatted in (
+            ('Aku beli rak sepatu Rp150.000', 'rak sepatu', 'Rp150.000'),
+            ('Ulun tadi nukar payung lipat, habis 45rb', 'payung lipat', 'Rp45.000'),
+        ):
+            with self.subTest(text=text):
+                self.model('draft', kind='expense', category='belanja', description=description)
+                reply = await self.say(text)
+                self.assertIn(f'Pengeluaran {formatted} · Belanja · {description}', reply)
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
     async def test_ambiguous_mixed_categories_ask_instead_of_drafting(self):
-        self.model('clarify')
+        self.model('clarify', reason='mixed_purposes')
         reply = await self.say('Tadi belanja baju dan makan, totalnya 25 ribu')
         self.post.assert_awaited_once()
-        self.assertIn('?', reply)
+        self.assertIn('Berapa nominal untuk masing-masing keperluan?', reply)
         self.assertNotIn('Belum disimpan', reply)
         self.assertIn('Tidak ada', await self.say('Iya, simpan'))
         self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
+    async def test_clarification_asks_for_the_missing_field(self):
+        for text, reason, question in (
+            ('Tadi habis 80 ribu', 'missing_purpose', 'Uangnya dipakai untuk apa?'),
+            ('Tadi beli payung lipat', 'missing_amount', 'Berapa nominalnya dalam rupiah?'),
+        ):
+            with self.subTest(text=text):
+                self.model('clarify', reason=reason)
+                self.assertIn(question, await self.say(text))
+                self.assertIn('Tidak ada', await self.say('Iya, simpan'))
 
     async def test_banjar_and_mixed_indonesian_use_local_amount(self):
         for text, kind, category, preview in (
@@ -169,6 +207,14 @@ class TelegramConversationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(fields=fields):
                 self.model('draft', **fields)
                 self.assertNotIn('belum disimpan', (await self.say('Aku habis 25 ribu, kategori makan')).lower())
+        self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
+
+    async def test_draft_cannot_store_invented_or_masked_description(self):
+        for description in ('perak', 'cincin emas 2 juta', 'cincin emas NOMINAL', ['cincin emas']):
+            with self.subTest(description=description):
+                self.model('draft', kind='expense', category='belanja', description=description)
+                self.assertNotIn('Belum disimpan', await self.say('Saya belanja cincin emas 2 juta rupiah'))
+                self.assertIn('Tidak ada', await self.say('Iya, simpan'))
         self.assertEqual(self.ledger.cash_flow().transaction_count, 0)
 
     async def test_summary_filters_local_month_and_reads_latest_entries(self):
