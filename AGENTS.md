@@ -12,52 +12,21 @@
 - Jika informasi penting tentang transaksi belum lengkap, minta klarifikasi alih-alih menebak.
 - Jangan menyatakan transaksi sudah tersimpan sebelum hasil penyimpanannya terverifikasi. Jika belum ada penyimpanan, nyatakan bahwa transaksi belum disimpan.
 
-## Penyimpanan uji fiktif — Lesson 3
-- Untuk permintaan pencatatan eksplisit atau pembacaan ledger uji yang disepakati, gunakan skill proyek `finance-transactions` dan `finance_cli.py`. Jangan mencatat contoh atau analisis biasa. Pastikan keberhasilan dari hasil CLI aktual, bukan dari ingatan percakapan.
-- CLI hanya membuka ledger fiktif bernama di `data/finance-cli/`; jangan menggunakan `data/finance.db` dari percakapan.
+## Kebijakan operasional — Personal Finance AI Agent
 
-## Laporan Excel fiktif — Lesson 4
-- Untuk permintaan eksplisit membuat atau memperbarui laporan Excel, gunakan skill proyek `finance-reporting` pada ledger uji fiktif yang disepakati. Satu workbook lokal diturunkan dari SQLite baca-saja; jangan gunakan database utama.
-- Analisis, baca, pencatatan, koreksi, dan pemulihan tidak mengekspor laporan secara otomatis. Jangan mengklaim sukses tanpa verifikasi dari CLI ekspor.
-
-## Anggaran bulanan fiktif — Lesson 5A
-- Gunakan skill `finance-budgets` dan CLI terstruktur pada ledger fiktif yang sudah ada dan disepakati. Pertanyaan anggaran hanya membaca SQLite. Tinjau nilai lama dan baru, lalu tunggu konfirmasi eksplisit sebelum mengubah anggaran yang sudah ada. Verifikasi hasil dari SQLite; tidak ada ekspor otomatis.
-
-## Dana darurat fiktif — Lesson 5B
-- Gunakan `finance-emergency` pada ledger fiktif yang sudah ada dan disepakati. Saldo adalah alokasi yang dilaporkan pengguna, bukan saldo bank. Jangan menggandakan mutasi sebagai transaksi umum. Tinjau dan konfirmasi penggantian konfigurasi atau saldo awal; verifikasi dari SQLite. Tidak ada ekspor otomatis.
-
-## Target tabungan fiktif — Lesson 5C
-- Gunakan `finance-savings` pada ledger fiktif yang sudah ada dan disepakati. Tinjau dan konfirmasi sebelum mencatat/mengoreksi saldo awal atau mengubah target. Verifikasi dari SQLite. Alokasi per target terpisah dari transaksi umum dan dana darurat; tidak ada transfer atau ekspor otomatis.
-
-## Analisis terjadwal fiktif — Lesson 6A
-- Jalankan `finance_analysis.py` hanya pada ledger fiktif yang sudah ada dan disepakati. `check-due`, `status`, dan `history` tidak menulis; `run-due` menjalankan catch-up dan hanya menulis jurnal analisis. Jangan jalankan pekerjaan atau retry dari percakapan tanpa permintaan eksplisit.
-- Jangan menyamakan arus kas dengan saldo bank atau snapshot dana darurat saat eksekusi dengan saldo pada tanggal jatuh tempo. Tidak ada ekspor otomatis.
-
-## Cron Hermes opsional — Lesson 6B
-- `finance_cron.py` hanya untuk ledger fiktif dan profil privat. Dry-run tidak mengubah state; instalasi eksplisit membuat job paused. Aktivasi terpisah memerlukan `resume --confirm`. Gunakan `--no-agent` dan delivery lokal; jangan aktifkan job, gateway, atau service dalam pengujian pengembangan.
-
-## Gateway Telegram opsional — Lesson 7A/7B
-- Baseline Telegram hanya untuk uji fiktif melalui DM pemilik. Allowlist identitas bukan otorisasi perubahan data. Jangan kirim data, file laporan, atau hasil analisis ke grup/kanal dan jangan aktifkan pengiriman terjadwal.
-- Profil Telegram baseline hanya boleh membaca skill dan melakukan simulasi tanpa akses ledger. Tolak permintaan mengubah SQLite melalui Telegram; arahkan pemilik ke CLI lokal. Jangan menyiapkan transaksi, menjalankan analisis terjadwal, atau mencoba SQL/akses file langsung dari Telegram.
-- `finance_telegram.py` hanya untuk pengujian offline dengan harness tepercaya dan ledger terisolasi; jangan daftarkan sebagai tool/skill atau mengganti jalur dengan shell. ID atau konfirmasi dari prompt, argumen, dan environment shell bukan bukti otorisasi. Terapkan pembatasan akses di luar instruksi ini.
-- Untuk perubahan lokal yang diminta lewat percakapan, tampilkan pratinjau ledger, operasi, nilai lama dan baru bila relevan, serta versi dan alasan yang diwajibkan skill. Tunggu jawaban eksplisit atas pratinjau sebelum memanggil operasi yang menulis, termasuk `prepare-add`; ikuti validasi, versi dan idempotensi CLI. Jangan terima persetujuan ambigu, kutipan, atau persetujuan lama setelah payload/sesi berubah. Jika hasil tidak pasti, baca status/riwayat sebelum retry.
-
-## Telegram single-user — menggantikan mode tester Lesson 8B
-- `FinanceScopeGatewayRunner` hanya melayani satu pengguna utama. Simpan ID numerik pengguna itu dalam `finance_owner_id` pada profil privat; `owner_id` merujuk pengguna bot, bukan operator VPS/GitHub. Tidak ada role tester atau akses gateway stok. Otorisasi hanya dari metadata DM Telegram asli.
-- Cocokkan perintah utuh sebelum memanggil GLM melalui Abacus.AI. Kirim hanya topik atau ringkasan kualitatif fiktif; jangan kirim isi chat mentah, identitas, nominal, histori, file, atau data ledger. Jalur model hanya menghasilkan teks, tidak menyediakan tool atau fallback agen umum.
-- Verifikasi offline saja; tidak ada izin aktivasi, perubahan kredensial/VPS, pengiriman live, baca/tulis ledger, atau ekspor. Otorisasi DM tidak menggantikan konfirmasi operasi finansial.
-
-## Rencana kemampuan — belum diaktifkan
-- Penggunaan pencatatan percakapan di luar ledger uji fiktif.
-- Pengingat target tabungan.
-
-## Batasan keamanan — berlaku sekarang
-- Gunakan hanya data fiktif. Jangan mengakses data keuangan asli.
-- Jangan melakukan transaksi perbankan atau investasi.
-- Jangan memasang skill, MCP, atau dependensi tanpa persetujuan pengguna.
-- Jangan mengubah konfigurasi global Hermes.
-- Jangan mengakses atau mengubah proyek OpenCode lama.
-- Gunakan hanya basis data uji fiktif yang diotorisasi, termasuk saat menyiapkan deployment. Lesson 7A mengizinkan konfigurasi dan smoke test offline saja di lingkungan pengembangan. Jangan aktifkan gateway, bot produksi, cron delivery, atau service persisten di laptop pengembang. Daftar rencana di atas bukan izin untuk mengaktifkan fitur.
+- Proyek ini adalah AI Personal Finance Assistant untuk satu pengguna Telegram yang terotorisasi melalui metadata DM dan finance_owner_id.
+- Pengguna boleh berinteraksi menggunakan bahasa Indonesia natural tanpa command khusus.
+- Gunakan model GLM melalui provider Abacus yang sudah tersedia untuk memahami percakapan dan menghasilkan tindakan keuangan terstruktur.
+- Financial Engine yang sudah ada menangani pencatatan, pembacaan, perhitungan, analisis, anggaran, tabungan, dan laporan.
+- Akses ledger hanya melalui antarmuka Financial Engine yang tervalidasi. LLM tidak boleh menjalankan SQL, shell, atau tool umum secara bebas.
+- Perubahan data keuangan memerlukan preview dan konfirmasi eksplisit dari pengguna. Pertahankan idempotency, validasi, dan verifikasi hasil penyimpanan.
+- Pertanyaan, ringkasan, dan analisis baca-saja boleh menggunakan data ledger tanpa konfirmasi perubahan.
+- Kirim hanya data yang diperlukan ke provider LLM. Jangan kirim kredensial, Telegram User ID, atau seluruh ledger tanpa kebutuhan dan persetujuan yang jelas.
+- Seluruh pengembangan dan pengujian memakai mock LLM serta ledger fiktif yang terisolasi.
+- Ledger nyata hanya boleh digunakan setelah integrasi berhasil diuji dan deployment disetujui secara eksplisit.
+- Pertahankan FinanceScopeGatewayRunner, pembatasan satu pengguna, dan private DM. Jangan menggunakan gateway Hermes standar.
+- Jangan mengubah model, provider, VPS, systemd, atau database produksi tanpa kebutuhan dan persetujuan eksplisit.
+- Tidak ada izin melakukan transfer bank, transaksi investasi, atau tindakan finansial eksternal.
 
 ## Efficient Development Workflow
 - Baca hanya file dan bagian yang relevan. Hindari pembacaan ulang kecuali file berubah atau ada informasi yang belum cukup.
