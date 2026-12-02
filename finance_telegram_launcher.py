@@ -5,11 +5,43 @@ from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
+import stat
 import sys
 
 
+def _private_ledger(path: Path, project: Path) -> Path:
+    if (not path.is_absolute() or path.is_relative_to(project) or path.resolve(strict=True) != path
+            or (os.name == 'nt' and (path.drive.startswith('\\\\') or ':' in path.name))):
+        raise ValueError('Unsafe ledger path')
+
+    def check_private(info):
+        if os.name == 'posix' and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ValueError('Ledger and directory must be private to the current account')
+
+    check_private(path.parent.stat())
+    if not os.access(path.parent, os.W_OK | os.X_OK):
+        raise ValueError('Ledger directory must allow SQLite sidecars')
+    for suffix in ('', '-journal', '-wal', '-shm'):
+        entry = path.with_name(path.name + suffix)
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if suffix:
+                continue
+            raise
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.access(entry, os.R_OK | os.W_OK):
+            raise ValueError('Unsafe ledger file or SQLite sidecar')
+        check_private(info)
+
+    # Verify access and the file format without creating, truncating or opening a SQLite connection.
+    with path.open('r+b') as file:
+        if file.read(16) != b'SQLite format 3\x00':
+            raise ValueError('Expected an existing SQLite database')
+    return path
+
+
 @contextmanager
-def private_runner():
+def private_runner(ledger_path: Path | None = None):
     # Resolve the explicit profile before importing Hermes (which caches its home).
     raw = os.environ.get('HERMES_HOME', '')
     home = Path(raw)
@@ -27,6 +59,8 @@ def private_runner():
                 raise ValueError('Profile must be private to the current account')
     if (home / 'gateway.json').exists():
         raise ValueError('Legacy configuration is not supported')
+    if ledger_path is not None:
+        ledger_path = _private_ledger(ledger_path, project)
     # Never borrow credentials or transport overrides from a developer's shell.
     if any(value and (key.startswith(('TELEGRAM_', 'GATEWAY_', 'ABACUS_')))
            for key, value in os.environ.items()):
@@ -54,7 +88,10 @@ def private_runner():
                 or config.platforms[Platform.TELEGRAM].token != secrets['TELEGRAM_BOT_TOKEN']):
             raise ValueError('Missing SDK or mismatched credentials')
         # Existing constructor owns single-owner, platform, multiplex and transport validation.
-        yield FinanceScopeGatewayRunner(config)
+        if ledger_path is None:
+            yield FinanceScopeGatewayRunner(config)
+        else:
+            yield FinanceScopeGatewayRunner(config, ledger_path=ledger_path)
     finally:
         reset_secret_scope(token)
 
@@ -76,12 +113,13 @@ async def serve(runner):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--preflight', action='store_true', help='Validate locally without connecting')
+    parser.add_argument('--ledger-path', type=Path, help='Explicit absolute path to an existing private SQLite ledger')
     args = parser.parse_args(argv)
     # Upstream config/transport exceptions can contain credentials or URLs. Never echo them.
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        with private_runner() as runner:
+        with private_runner(args.ledger_path) as runner:
             if args.preflight:
                 print('Finance-only preflight OK; no connection started.')
             else:
@@ -93,6 +131,8 @@ def main(argv=None):
     except Exception:
         print('Finance-only launcher refused or stopped; check private profile, SDK and transport locally.',
               file=sys.stderr)
+        if args.ledger_path is not None:
+            print('Also check that the SQLite ledger path and permissions are safe.', file=sys.stderr)
         return 1
     finally:
         logging.disable(previous)

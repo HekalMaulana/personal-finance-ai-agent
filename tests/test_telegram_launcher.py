@@ -11,9 +11,17 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import finance_telegram_launcher as launcher
+from finance_storage import TransactionStore
 
 
 class LauncherTests(unittest.TestCase):
+    def fictional_ledger(self, directory):
+        directory.mkdir(mode=0o700)
+        path = directory / 'fictional.db'
+        TransactionStore(path)
+        path.chmod(0o600)
+        return path
+
     @contextmanager
     def runtime(self):
         with TemporaryDirectory() as directory:
@@ -52,6 +60,63 @@ class LauncherTests(unittest.TestCase):
             fixture.gateway.load_gateway_config.assert_called_once_with(strict=True)
             fixture.runner.start.assert_not_awaited()
             fixture.scope.reset_secret_scope.assert_called_once()
+
+    def test_explicit_ledger_passed_to_runner_without_modifying_it(self):
+        for preflight in (False, True):
+            with (self.subTest(preflight=preflight), self.runtime() as f,
+                  patch('sys.stdout', new_callable=io.StringIO), patch.object(launcher, 'serve') as serve):
+                path = self.fictional_ledger(f.home.parent / 'ledger')
+                before = path.read_bytes()
+                args = ['--ledger-path', str(path)] + (['--preflight'] if preflight else [])
+                self.assertEqual(launcher.main(args), 0)
+                f.factory.assert_called_once_with(f.config, ledger_path=path)
+                if preflight:
+                    serve.assert_not_awaited()
+                else:
+                    serve.assert_awaited_once_with(f.runner)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_rejects_invalid_ledger_before_creating_runner(self):
+        with self.runtime() as f, patch('sys.stderr', new_callable=io.StringIO) as err:
+            project = f.home.parent / 'checkout'
+            inside = self.fictional_ledger(project)
+            wrong = f.home / 'not-a-ledger.db'
+            wrong.write_bytes(b'not SQLite')
+            missing = f.home / 'missing.db'
+            with patch.object(launcher, '__file__', str(project / 'finance_telegram_launcher.py')):
+                for path in (Path('fictional.db'), missing, f.home, inside, wrong):
+                    with self.subTest(path=path.name):
+                        self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
+                        self.assertNotIn(str(path), err.getvalue())
+                f.factory.assert_not_called()
+            self.assertFalse(missing.exists())
+
+    def test_rejects_hardlinked_ledger_or_sidecar(self):
+        with self.runtime() as f, patch('sys.stderr', new_callable=io.StringIO):
+            path = self.fictional_ledger(f.home.parent / 'ledger')
+            link = path.with_name('alias.db')
+            os.link(path, link)
+            self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
+            link.unlink()
+            sidecar = path.with_name(path.name + '-wal')
+            os.link(f.home / 'config.yaml', sidecar)
+            self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
+            f.factory.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX ledger permissions and symlinks')
+    def test_rejects_public_and_symlinked_ledger(self):
+        with self.runtime() as f, patch('sys.stderr', new_callable=io.StringIO):
+            path = self.fictional_ledger(f.home.parent / 'ledger')
+            link = path.with_name('alias.db')
+            link.symlink_to(path)
+            self.assertEqual(launcher.main(['--ledger-path', str(link), '--preflight']), 1)
+            path.chmod(0o644)
+            self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
+            path.chmod(0o600)
+            path.parent.chmod(0o755)
+            self.assertEqual(launcher.main(['--ledger-path', str(path), '--preflight']), 1)
+            f.factory.assert_not_called()
 
     def test_unsafe_profile_or_credentials_never_construct_runner(self):
         cases = ('missing_home', 'default_home', 'missing_config', 'missing_secret',

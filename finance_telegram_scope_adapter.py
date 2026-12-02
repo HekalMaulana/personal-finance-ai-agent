@@ -161,7 +161,7 @@ class FinanceScopeGatewayRunner(GatewayAdapterLifecycleMixin):
         _validate_owner(owner_id)
         _validate_transport(telegram)
         self._finance_owner_id = owner_id
-        # Only an explicit trusted caller can attach a ledger. The live launcher supplies none.
+        # Only an explicit trusted caller can attach a ledger.
         self._finance_conversation = (FinanceConversation(owner_id, ledger_path)
                                       if ledger_path is not None else None)
         self.config = config

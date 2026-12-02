@@ -144,13 +144,13 @@ The private `platforms.telegram.extra.finance_owner_id` setting must be one posi
 
 The isolated client reads `ABACUS_API_KEY` from the private runtime's secrets and uses the Abacus.AI RouteLLM self-serve Chat Completions endpoint with explicit model `glm-5.1` (no universal router or enterprise endpoint fallback). See the [provider API contract](https://abacus.ai/help/developer-platform/route-llm/chat-completions/). Missing credentials, an unavailable provider, redirects, non-text responses, or tool calls yield a local unavailable notice without retries or agent fallback. The request declares no function or Abacus tools and sets `tool_choice` to `none`. No code executes model output. This change does not configure or rotate keys.
 
-Start with `/finance bantuan`. `/finance edukasi dana-darurat` accepts the exact topic `arus-kas`, `anggaran`, `dana-darurat`, or `target-tabungan`. `/finance analisis arus-kas 5000000 3500000` illustrates the analysis syntax; all four simulation topics support the `analisis` prefix. Plain `/finance arus-kas 5000000 3500000` runs locally. Exact calculations stay local even for analysis. Only a predefined topic and, for analysis, a qualitative description of the fictional scenario go to Abacus.AI; no raw message, numeric amount, Telegram ID, file, or history is sent. Use fictional scenarios only; the bot cannot determine whether amounts entered are real. Free-form text and mixed commands are refused before inference. Transactions, budgets, emergency-fund changes, savings changes, ledger reads/writes, and reports remain local-only. A valid DM is not authorization for a financial operation.
+Start with `/finance bantuan`. `/finance edukasi dana-darurat` accepts the exact topic `arus-kas`, `anggaran`, `dana-darurat`, or `target-tabungan`. `/finance analisis arus-kas 5000000 3500000` illustrates the analysis syntax; all four simulation topics support the `analisis` prefix. Plain `/finance arus-kas 5000000 3500000` runs locally. Exact calculations stay local even for analysis. Only a predefined topic and, for analysis, a qualitative description of the fictional scenario go to Abacus.AI; no raw message, numeric amount, Telegram ID, file, or history is sent. Use fictional scenarios only; the bot cannot determine whether amounts entered are real. Without `--ledger-path`, free-form text is refused before inference and all ledger operations remain local-only. Budget, emergency-fund and savings changes and reports remain local-only with or without a ledger. A valid DM is not authorization for a financial write.
 
 Run `python -B -m unittest discover -s tests -p 'test_telegram*.py' -q` with the project interpreter. With the existing Hermes interpreter and upstream `v0.23.4` source, run `python -B tests/smoke_hermes_telegram_scope.py --hermes-source PATH_TO_HERMES_0_23_4`. The probe exercises actual adapter lifecycle with Telegram SDK/Bot API stand-ins and mocked Abacus HTTP, including early DMs, fatal polling recovery after explicit `start()`, and shutdown. Adapter replacements within the same runner share Hermes transport claims, so an in-flight completion is not submitted again if its update is replayed during replacement. This does not guarantee deduplication across process crashes or redelivery by Telegram. No live launcher, credentials changes, supervisor, VPS deployment, or live provider access is included. Keep all Telegram financial operations disabled until separately approved live acceptance and verifiable confirmation.
 
 ### Natural-language finance: offline integration
 
-The offline probe supplies a disposable ledger explicitly with `FinanceScopeGatewayRunner(config, ledger_path=fictional_ledger)`. The live launcher passes no ledger. Chat, YAML and environment variables cannot select a ledger. The owner-only DM route uses the same Abacus client and model; only recognized terms, a nominal placeholder and whether a draft exists reach GLM. No amounts, IDs or ledger results are sent. The model proposes JSON actions; the existing financial engine validates data, computes summaries, and persists confirmed transactions.
+The offline probe supplies a disposable ledger explicitly with `FinanceScopeGatewayRunner(config, ledger_path=fictional_ledger)`. The launcher passes a ledger only when the operator supplies `--ledger-path`. Chat, YAML and environment variables cannot select a ledger. The owner-only DM route uses the same Abacus client and model; only recognized terms, a nominal placeholder and whether a draft exists reach GLM. No amounts, IDs or ledger results are sent. The model proposes JSON actions; the existing financial engine validates data, computes summaries, and persists confirmed transactions.
 
 A preview must be acknowledged by the active Telegram client before a newer, explicit owner confirmation can save it. The five-minute window and adapter replacement invalidate stale drafts. Draft revisions require a new preview. The engine reuses one idempotency key for the initiating message (bot, owner and message ID) and reads back the record before reporting success. This does not make transport delivery receipts durable or validate production isolation.
 
@@ -159,9 +159,9 @@ Run `python -B tests/smoke_hermes_telegram_scope.py` with the installed Hermes i
 ### Lesson 8C: minimal foreground launcher
 
 `finance_telegram_launcher.py` explicitly constructs the existing
-`FinanceScopeGatewayRunner`; it never invokes the stock gateway or the financial
-engine. Ledger access, transaction operations, tools, and Excel remain disabled.
-This adds no service, daemon, deployment automation, or permission to activate a bot.
+`FinanceScopeGatewayRunner`, never the stock gateway. Without `--ledger-path` it
+has no ledger access. The opt-in attaches the existing FinanceConversation; it
+does not enable generic tools or Excel, change systemd, or authorize deployment.
 
 On a separately approved host, use the Hermes v0.23.4 Python interpreter with its
 existing Telegram SDK and importable Hermes source. Set an absolute `HERMES_HOME`
@@ -186,18 +186,29 @@ python -B finance_telegram_launcher.py --preflight
 python -B finance_telegram_launcher.py
 ```
 
-Preflight constructs and validates the runner without connecting. Start is foreground
+For a separately approved run with a ledger, use an existing SQLite ledger initialized
+by the financial engine. Use an absolute local path outside the checkout, in a private
+directory that allows SQLite to create its sidecars. On POSIX, own the directory and
+files and deny group/other access (e.g. `0700` directory and `0600` file). On Windows,
+verify the directory and file ACLs for the dedicated account before launch. Linked
+files are rejected. Start with a fictional ledger; do not attach real data without
+separate acceptance and deployment approval.
+
+```bash
+python -B finance_telegram_launcher.py --preflight --ledger-path "/path/to/private/fictional.db"
+python -B finance_telegram_launcher.py --ledger-path "/path/to/private/fictional.db"
+```
+
+Preflight validates the runner and, if supplied, the ledger path, access and SQLite
+header without modifying the file or connecting. It does not check database integrity. Start is foreground
 only; Ctrl+C invokes async cleanup and exits with code 130. A startup failure or
 disconnected/fatal transport stops the launcher rather than retrying or falling back
 to a general gateway. Error output is generic and upstream logging is suppressed to
 avoid exposing credentials or transport URLs.
 
-Verification in this workspace: mocked Telegram-targeted tests passed (33 tests,
-one POSIX-only skip). The single full-regression attempt discovered 120 tests and
-ended with four errors because `openpyxl` is absent, plus two skips. No dependencies
-were installed; regression acceptance and commit/push are blocked. Launcher tests
-use mocked configuration and runner lifecycle, not live Telegram or Abacus. Ubuntu
-24.04 execution and actual Bot API acceptance remain unverified. No bot was started.
+Launcher tests cover the default no-ledger path, explicit preflight and startup with
+an unchanged fictional ledger, and rejection of unsafe paths. They mock configuration
+and the runner lifecycle. Live Telegram, live Abacus and deployment remain unverified.
 
 ## 4. Verification (Lessons 7A–7D)
 
